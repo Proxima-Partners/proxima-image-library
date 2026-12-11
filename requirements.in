@@ -12,7 +12,7 @@ msal==1.39.0
 cryptography==50.0.2
 # Tracing only: no database, metrics or log auto-instrumentation.
 azure-monitor-opentelemetry-exporter==1.0.0b58
-opentelemetry-sdk==1.45.1
-opentelemetry-instrumentation-flask==0.66b1
-opentelemetry-instrumentation-requests==0.66b1
-opentelemetry-instrumentation-threading==0.66b1
+opentelemetry-sdk==1.45.2
+opentelemetry-instrumentation-flask==0.66b2
+opentelemetry-instrumentation-requests==0.66b2
+opentelemetry-instrumentation-threading==0.66b2
