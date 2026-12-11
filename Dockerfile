@@ -1,7 +1,7 @@
-# Matching Docker Hardened Python 3.12.15 / Debian 13 images. Update both
+# Matching Docker Hardened Python 3.12.16 / Debian 13 images. Update both
 # digests by reviewed PR; the minimal image still has to pass the scan gate.
-ARG PYTHON_BUILD_IMAGE=dhi.io/python:3.12-debian13-dev@sha256:a3d43f90a9e72d5fa53efa18c692f020604c95e89bc7de62aa9cafad7ee9c795
-ARG PYTHON_RUNTIME_IMAGE=dhi.io/python:3.12-debian13@sha256:a67245096d56c6ce891b9bec78a8090850907af9314185597c6b5d75438ca999
+ARG PYTHON_BUILD_IMAGE=dhi.io/python:3.12.16-debian13-dev@sha256:6ca2cc108f0267710781cc1aa5614a60a7be45c8afc88f329677cabd0bda1f74
+ARG PYTHON_RUNTIME_IMAGE=dhi.io/python:3.12.16-debian13@sha256:6f6305ba860ed87881a4c101a084e4959a73107591b1f2b2f3d711086855c491
 FROM ${PYTHON_BUILD_IMAGE} AS dependencies
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
