@@ -34,7 +34,8 @@ resource registry 'Microsoft.ContainerRegistry/registries@2025-11-01' = {
   name: 'proximaimagelibrary'
   location: location
   tags: tags
-  sku: { name: 'Premium' }
+  // Approved cost cutback, 2026-12-10: preserve authenticated ABAC pulls on Basic.
+  sku: { name: 'Basic' }
   properties: {
     adminUserEnabled: false
     anonymousPullEnabled: false
@@ -51,7 +52,8 @@ resource plan 'Microsoft.Web/serverfarms@2024-04-01' = {
   location: location
   tags: tags
   kind: 'linux'
-  sku: { name: 'P2v3', tier: 'PremiumV3', capacity: 1 }
+  // Keep the existing resource name to preserve app/slot attachments and state.
+  sku: { name: 'P1v3', tier: 'PremiumV3', capacity: 1 }
   properties: { reserved: true }
 }
 resource app 'Microsoft.Web/sites@2024-04-01' = {

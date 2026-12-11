@@ -54,8 +54,9 @@ def provision(operator_ipv4, operator_object_id, *, transport=None):
     io = transport or AzureTransport()
     # Preflight the exact dedicated plan and all create-only names before writes.
     plan = io.json("GET", ARM + PLAN_ID + "?api-version=" + API)
-    if plan["id"].lower() != PLAN_ID.lower() or plan["sku"]["name"] != "P2v3" or plan["sku"]["capacity"] != 1:
-        raise AzureIOError("Dedicated one-instance P2v3 plan differs")
+    # P1v3 is the approved cost baseline; P2v3 remains the captured rollback tier.
+    if plan["id"].lower() != PLAN_ID.lower() or plan["sku"]["name"] not in {"P1v3", "P2v3"} or plan["sku"]["capacity"] != 1:
+        raise AzureIOError("Dedicated one-instance approved PremiumV3 plan differs")
     for resource, version in ((APP_ID, API), (IDENTITY_ID, "2023-01-31"), (CONTAINER_ID, "2023-05-01")):
         status, _, _ = io.request("GET", ARM + resource + "?api-version=" + version, accepted=(200, 404))
         if status != 404:
