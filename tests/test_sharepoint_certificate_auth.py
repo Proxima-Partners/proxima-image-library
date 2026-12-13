@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import socket
+import subprocess
+import sys
 import time
 import traceback
 from types import SimpleNamespace
@@ -28,14 +30,16 @@ CLIENT = '2d383586-dfba-4058-81e0-a62ab1b426f8'
 CANARY = 'synthetic-response-must-never-appear'
 
 
-def material(*, bits=2048, ca=False, offset=timedelta(days=-1), duration=timedelta(days=2), other_key=False):
+def material(*, bits=2048, ca=False, offset=timedelta(days=-1), duration=timedelta(days=2), other_key=False, basic_constraints=True):
     key = rsa.generate_private_key(public_exponent=65537, key_size=bits)
     public = rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key() if other_key else key.public_key()
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'offline synthetic test')])
     before = datetime.now(timezone.utc) + offset
-    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(public)
-            .serial_number(x509.random_serial_number()).not_valid_before(before).not_valid_after(before + duration)
-            .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True).sign(key, hashes.SHA256()))
+    builder = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(public)
+               .serial_number(x509.random_serial_number()).not_valid_before(before).not_valid_after(before + duration))
+    if basic_constraints:
+        builder = builder.add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True)
+    cert = builder.sign(key, hashes.SHA256())
     private = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode()
     certificate = cert.public_bytes(serialization.Encoding.PEM).decode()
     return key, cert, private + certificate
@@ -93,6 +97,35 @@ def test_actual_ps256_signature_and_exact_assertion_contract(valid):
 def test_reject_mismatch_weak_ca_future_expired(options):
     with pytest.raises(SharePointAuthenticationError, match=CONFIG_ERROR):
         CertificateAssertion(TENANT, CLIENT, material(**options)[2])
+
+
+def test_leaf_without_basic_constraints_is_accepted():
+    assert CertificateAssertion(TENANT, CLIENT, material(basic_constraints=False)[2]).token_data()['client_assertion']
+
+
+def replace_payload(pem, label, transform):
+    start, end = '-----BEGIN ' + label + '-----', '-----END ' + label + '-----'
+    prefix, rest = pem.split(start)
+    encoded, suffix = rest.split(end)
+    compact = encoded.replace('\n', '').replace('\r', '')
+    return prefix + start + '\n' + transform(compact) + '\n' + end + suffix
+
+
+@pytest.mark.parametrize('label', ['PRIVATE KEY', 'CERTIFICATE'])
+def test_der_trailing_bytes_are_rejected_without_echoing_material(valid, label):
+    malformed = replace_payload(valid[2], label, lambda v: base64.b64encode(base64.b64decode(v) + CANARY.encode()).decode())
+    with pytest.raises(SharePointAuthenticationError) as caught:
+        CertificateAssertion(TENANT, CLIENT, malformed)
+    assert str(caught.value) == CONFIG_ERROR
+    formatted = ''.join(traceback.format_exception(caught.type, caught.value, caught.tb))
+    assert CANARY not in formatted and malformed not in formatted
+
+
+@pytest.mark.parametrize('label', ['PRIVATE KEY', 'CERTIFICATE'])
+def test_noncanonical_base64_is_rejected(valid, label):
+    malformed = replace_payload(valid[2], label, lambda v: v + '=')
+    with pytest.raises(SharePointAuthenticationError, match=CONFIG_ERROR):
+        CertificateAssertion(TENANT, CLIENT, malformed)
 
 
 @pytest.mark.parametrize('transform', [lambda v: '', lambda v: CANARY,
@@ -200,6 +233,20 @@ def test_serialized_refresh_cache_and_new_nonce(monkeypatch, valid):
     assert client._get_token() == 'synthetic-token' and len(calls) == 2 and calls[0] != calls[1]
 
 
+def test_expired_certificate_cannot_return_a_still_cached_token(monkeypatch, valid):
+    configure(monkeypatch, valid[2]); calls = []
+    def post(*args, **kwargs):
+        calls.append(1)
+        return SimpleNamespace(status_code=200, json=lambda: dict(access_token='synthetic-token', expires_in=3600))
+    monkeypatch.setattr('requests.post', post)
+    client = SharePointClient()
+    assert client._get_token() == 'synthetic-token'
+    client._certificate_credential._clock = lambda: valid[1].not_valid_after_utc.timestamp() + 1
+    with pytest.raises(SharePointAuthenticationError, match=TOKEN_ERROR):
+        client._get_token()
+    assert calls == [1] and client._token == ''
+
+
 def test_legacy_password_request_remains_default(monkeypatch):
     monkeypatch.setenv('SHAREPOINT_CLIENT_SECRET', 'synthetic-password'); calls = []
     def post(*args, **kwargs):
@@ -220,3 +267,24 @@ def test_cli_configuration_accepts_certificate_without_password(monkeypatch, val
     monkeypatch.setenv('SHAREPOINT_CLIENT_SECRET', CANARY)
     with pytest.raises(SharePointAuthenticationError, match=CONFIG_ERROR):
         Config.validate()
+
+
+def test_runtime_configuration_validates_without_graph_requests(monkeypatch, valid):
+    from src.config import Config
+    monkeypatch.setattr(Config, 'TEST_MODE', True)
+    Config.validate_runtime()  # Absent legacy credentials remain permitted here.
+    configure(monkeypatch, valid[2])
+    Config.validate_runtime()
+    monkeypatch.setenv('SHAREPOINT_CLIENT_SECRET', CANARY)
+    with pytest.raises(SharePointAuthenticationError, match=CONFIG_ERROR):
+        Config.validate_runtime()
+
+
+def test_real_app_import_rejects_invalid_certificate_before_readiness(monkeypatch):
+    configure(monkeypatch, CANARY)
+    environment = os.environ.copy()
+    environment.update(PYTHON_DOTENV_DISABLED='1', PYTHONDONTWRITEBYTECODE='1', TEST_MODE='true')
+    result = subprocess.run([sys.executable, '-c', 'import src.app'], capture_output=True, text=True,
+                            env=environment, timeout=30)
+    assert result.returncode != 0 and CONFIG_ERROR in result.stderr
+    assert CANARY not in result.stderr + result.stdout

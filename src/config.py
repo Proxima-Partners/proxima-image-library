@@ -116,6 +116,9 @@ class Config:
     @staticmethod
     def validate_runtime() -> None:
         """Validate runtime safety constraints that must hold in every mode."""
+        from src.sharepoint_auth import authentication_mode, certificate_credential
+        if authentication_mode() == 'certificate':
+            certificate_credential()
         if Config.DEV_AUTH_BYPASS and not Config.TEST_MODE:
             raise ValueError(
                 "Invalid configuration: DEV_AUTH_BYPASS=true is only allowed when TEST_MODE=true"

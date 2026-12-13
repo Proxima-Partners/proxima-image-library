@@ -59,14 +59,30 @@ class CertificateAssertion:
             if (len(matches) != 2 or {m.group(1) for m in matches} != {'PRIVATE KEY', 'CERTIFICATE'}
                     or _PEM.sub('', pem).strip()):
                 raise ValueError()
-            blocks = {m.group(1): m.group(0).encode('ascii') for m in matches}
-            key = serialization.load_pem_private_key(blocks['PRIVATE KEY'], password=None)
-            certificate = x509.load_pem_x509_certificate(blocks['CERTIFICATE'])
+            blocks = {}
+            for match in matches:
+                label = match.group(1)
+                payload = match.group(0).split('-----')[2]
+                compact = payload.replace('\r', '').replace('\n', '')
+                der = base64.b64decode(compact, validate=True)
+                if base64.b64encode(der).decode('ascii') != compact:
+                    raise ValueError()
+                blocks[label] = der
+            key = serialization.load_der_private_key(blocks['PRIVATE KEY'], password=None)
+            certificate = x509.load_der_x509_certificate(blocks['CERTIFICATE'])
+            if (key.private_bytes(serialization.Encoding.DER, serialization.PrivateFormat.PKCS8,
+                                  serialization.NoEncryption()) != blocks['PRIVATE KEY']
+                    or certificate.public_bytes(serialization.Encoding.DER) != blocks['CERTIFICATE']):
+                raise ValueError()
             public = certificate.public_key()
             if (not isinstance(key, rsa.RSAPrivateKey) or key.key_size < 2048
-                    or not isinstance(public, rsa.RSAPublicKey) or public.public_numbers() != key.public_key().public_numbers()
-                    or certificate.extensions.get_extension_for_class(x509.BasicConstraints).value.ca):
+                    or not isinstance(public, rsa.RSAPublicKey) or public.public_numbers() != key.public_key().public_numbers()):
                 raise ValueError()
+            try:
+                if certificate.extensions.get_extension_for_class(x509.BasicConstraints).value.ca:
+                    raise ValueError()
+            except x509.ExtensionNotFound:
+                pass
             try:
                 usage = certificate.extensions.get_extension_for_class(x509.KeyUsage).value
                 if not usage.digital_signature or usage.key_cert_sign or usage.crl_sign:
@@ -86,12 +102,19 @@ class CertificateAssertion:
     def __repr__(self):
         return '<SharePointCertificateAssertion>'
 
-    def token_data(self):
+    def validate_current(self):
         try:
             timestamp = self._clock()
             current = datetime.fromtimestamp(timestamp, timezone.utc)
             if not self._certificate.not_valid_before_utc <= current < self._certificate.not_valid_after_utc:
                 raise ValueError()
+            return timestamp
+        except Exception:
+            raise SharePointAuthenticationError(TOKEN_ERROR) from None
+
+    def token_data(self):
+        try:
+            timestamp = self.validate_current()
             now = int(timestamp)
             expires = min(now + 300, int(self._certificate.not_valid_after_utc.timestamp()))
             if expires <= now:

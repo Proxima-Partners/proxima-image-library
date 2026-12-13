@@ -40,6 +40,12 @@ class SharePointClient:
             return self._get_token_locked()
 
     def _get_token_locked(self) -> str:
+        if self._certificate_credential is not None:
+            try:
+                self._certificate_credential.validate_current()
+            except SharePointAuthenticationError:
+                self._token, self._token_expiry = '', 0.0
+                raise SharePointAuthenticationError(TOKEN_ERROR) from None
         if self._token and time.time() < self._token_expiry - 60:
             return self._token
         if self._certificate_credential is not None:
