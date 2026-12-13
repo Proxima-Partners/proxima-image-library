@@ -42,5 +42,23 @@
     "registryDigest": null,
     "liveCertificateAcceptance": false,
     "staffSigninCertificateSupport": false
+  },
+  "peteCertificateLocalCandidate": {
+    "sourceCommit": "44266748a8292467e65dcac230f1ab76399c0ce2",
+    "branch": "implementation/library-neutral-integration",
+    "runtime": "Node22.23.4 Linux/amd64",
+    "exactLockCombinedChecks": "passed offline",
+    "jestTestsPassed": 3340,
+    "certificateTestGroupsPassed": 11,
+    "conditionalBicepCompileTest": "skipped; no infrastructure source changes",
+    "catalogTools": 167,
+    "archiveSha256": "4adb8577a96f81f10d9f2008048a06027b1024d29c0a0008e0554fab406ccfaf",
+    "packagedSourceDigest": "bdf5ac3250cd63412a8db36a237a616e896869aa9fd99c921e2e7939988bb5e4",
+    "byteIdenticalReproduction": true,
+    "packagedRuntimeVerified": true,
+    "packaging": "offline reuse of verified exact-lock dependencies; dev prune; original source/profile/timestamp/ZIP rules",
+    "artifactPublished": false,
+    "deployment": false,
+    "mainCiReleaseAcceptance": false
   }
 }
