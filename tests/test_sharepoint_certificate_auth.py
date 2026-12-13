@@ -247,6 +247,21 @@ def test_expired_certificate_cannot_return_a_still_cached_token(monkeypatch, val
     assert calls == [1] and client._token == ''
 
 
+def test_certificate_expiring_during_response_cannot_publish_token(monkeypatch, valid):
+    configure(monkeypatch, valid[2]); calls = []
+    client = SharePointClient()
+    def post(*args, **kwargs):
+        calls.append(1)
+        def result():
+            client._certificate_credential._clock = lambda: valid[1].not_valid_after_utc.timestamp() + 1
+            return dict(access_token='synthetic-token', expires_in=3600)
+        return SimpleNamespace(status_code=200, json=result)
+    monkeypatch.setattr('requests.post', post)
+    with pytest.raises(SharePointAuthenticationError, match=TOKEN_ERROR):
+        client._get_token()
+    assert calls == [1] and client._token == '' and client._token_expiry == 0
+
+
 def test_legacy_password_request_remains_default(monkeypatch):
     monkeypatch.setenv('SHAREPOINT_CLIENT_SECRET', 'synthetic-password'); calls = []
     def post(*args, **kwargs):

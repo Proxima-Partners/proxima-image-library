@@ -80,6 +80,7 @@ class SharePointClient:
                     or not isinstance(lifetime, int) or not 0 < lifetime <= 86400
                     or result.get('token_type', 'Bearer').lower() != 'bearer'):
                 raise ValueError()
+            self._certificate_credential.validate_current()
             self._token, self._token_expiry = token, time.time() + lifetime
             return token
         except Exception:
