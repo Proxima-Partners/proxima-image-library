@@ -28,5 +28,19 @@
     "exactLockCi": "https://github.com/Proxima-Partners/proxima-pete-mcp/actions/runs/49148357252",
     "ciConclusion": "success",
     "productionDeployment": false
+  },
+  "certificateLocalCandidate": {
+    "runtimeSourceCommit": "8e5414e462067148e73fd03c05c746306cbd1d9b",
+    "sourceInventorySha256": "ccc74511edd0aa81c4b7ba2fc0df075d3df3da1ad016e61966c0d2d70bf04687",
+    "imageTag": "image-library:certificate-candidate-20261213",
+    "localImageId": "sha256:5c6126da56896930e2ba04057a00cb3c07b10e6532545cd6660f92badd059af7",
+    "platform": "linux/amd64",
+    "targetRuntimeTestsPassed": 1439,
+    "allJavaScriptChecksPassed": 21,
+    "runtimeStartupIdentityAuthenticationAssetsShutdown": "passed; network none; ephemeral tmpfs only",
+    "published": false,
+    "registryDigest": null,
+    "liveCertificateAcceptance": false,
+    "staffSigninCertificateSupport": false
   }
 }
