@@ -1,0 +1,222 @@
+"""Offline certificate assertions and shared file/list client contracts."""
+import base64
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import os
+import socket
+import time
+import traceback
+from types import SimpleNamespace
+
+os.environ['PYTHON_DOTENV_DISABLED'] = '1'
+
+import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.x509.oid import NameOID
+
+from src.sharepoint_auth import (CertificateAssertion, SharePointAuthenticationError,
+                                 authentication_mode, certificate_credential, CONFIG_ERROR, TOKEN_ERROR)
+from src.sharepoint_client import SharePointClient
+from src.sharepoint_list_client import SharePointListClient
+
+TENANT = 'a87255bb-ca4b-4ada-9354-5e0579f6e68f'
+CLIENT = '2d383586-dfba-4058-81e0-a62ab1b426f8'
+CANARY = 'synthetic-response-must-never-appear'
+
+
+def material(*, bits=2048, ca=False, offset=timedelta(days=-1), duration=timedelta(days=2), other_key=False):
+    key = rsa.generate_private_key(public_exponent=65537, key_size=bits)
+    public = rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key() if other_key else key.public_key()
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'offline synthetic test')])
+    before = datetime.now(timezone.utc) + offset
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(public)
+            .serial_number(x509.random_serial_number()).not_valid_before(before).not_valid_after(before + duration)
+            .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True).sign(key, hashes.SHA256()))
+    private = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode()
+    certificate = cert.public_bytes(serialization.Encoding.PEM).decode()
+    return key, cert, private + certificate
+
+
+@pytest.fixture(scope='module')
+def valid():
+    return material()
+
+
+@pytest.fixture(autouse=True)
+def offline(monkeypatch):
+    for field in ('SHAREPOINT_AUTH_MODE', 'SHAREPOINT_CLIENT_SECRET', 'SHAREPOINT_CLIENT_CERTIFICATE_PEM',
+                  'SHAREPOINT_TENANT_ID', 'SHAREPOINT_CLIENT_ID'):
+        monkeypatch.delenv(field, raising=False)
+    def denied(*args, **kwargs):
+        pytest.fail('network not intercepted')
+    monkeypatch.setattr(socket.socket, 'connect', denied)
+    monkeypatch.setattr(socket, 'create_connection', denied)
+    monkeypatch.setattr('requests.post', denied)
+
+
+def configure(monkeypatch, pem):
+    monkeypatch.setenv('SHAREPOINT_AUTH_MODE', 'certificate')
+    monkeypatch.setenv('SHAREPOINT_TENANT_ID', TENANT)
+    monkeypatch.setenv('SHAREPOINT_CLIENT_ID', CLIENT)
+    monkeypatch.setenv('SHAREPOINT_CLIENT_CERTIFICATE_PEM', pem)
+
+
+def decode_part(part):
+    return base64.urlsafe_b64decode(part + '=' * (-len(part) % 4))
+
+
+def test_actual_ps256_signature_and_exact_assertion_contract(valid):
+    key, cert, pem = valid
+    assertion = CertificateAssertion(TENANT, CLIENT, pem)
+    first, second = assertion.token_data(), assertion.token_data()
+    assert 'client_secret' not in first and first['scope'] == 'https://graph.microsoft.com/.default'
+    assert first['client_assertion_type'] == 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer'
+    head, claims, sig = first['client_assertion'].split('.')
+    header, body = json.loads(decode_part(head)), json.loads(decode_part(claims))
+    cert.public_key().verify(decode_part(sig), (head + '.' + claims).encode(),
+                             padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=32), hashes.SHA256())
+    digest = hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).digest()
+    assert header == {'alg': 'PS256', 'typ': 'JWT', 'x5t#S256': base64.urlsafe_b64encode(digest).rstrip(b'=').decode()}
+    assert body['iss'] == body['sub'] == CLIENT
+    assert body['aud'] == 'https://login.microsoftonline.com/' + TENANT + '/oauth2/v2.0/token'
+    assert body['iat'] == body['nbf'] and 0 < body['exp'] - body['iat'] <= 300
+    assert body['jti'] != json.loads(decode_part(second['client_assertion'].split('.')[1]))['jti']
+    assert 'PRIVATE KEY' not in repr(assertion)
+
+
+@pytest.mark.parametrize('options', [dict(other_key=True), dict(bits=1024), dict(ca=True),
+    dict(offset=timedelta(days=1)), dict(offset=timedelta(days=-3), duration=timedelta(days=1))])
+def test_reject_mismatch_weak_ca_future_expired(options):
+    with pytest.raises(SharePointAuthenticationError, match=CONFIG_ERROR):
+        CertificateAssertion(TENANT, CLIENT, material(**options)[2])
+
+
+@pytest.mark.parametrize('transform', [lambda v: '', lambda v: CANARY,
+    lambda v: v + CANARY, lambda v: v + v, lambda v: v.replace('\n', r'\n'),
+    lambda v: v.replace('PRIVATE KEY', 'RSA PRIVATE KEY'), lambda v: v + '\N{SNOWMAN}',
+    lambda v: v + (' ' * 16384), lambda v: v.split('-----BEGIN CERTIFICATE-----')[0]])
+def test_strict_pem_and_safe_configuration_errors(valid, transform):
+    with pytest.raises(SharePointAuthenticationError) as caught:
+        CertificateAssertion(TENANT, CLIENT, transform(valid[2]))
+    assert str(caught.value) == CONFIG_ERROR and caught.value.__cause__ is None
+    assert CANARY not in ''.join(traceback.format_exception(caught.type, caught.value, caught.tb))
+
+
+@pytest.mark.parametrize('tenant,client', [('invalid', CLIENT), (TENANT, 'invalid'), ('0' * 32, CLIENT)])
+def test_certificate_ids_must_be_nonzero_canonical_uuids(valid, tenant, client):
+    with pytest.raises(SharePointAuthenticationError):
+        CertificateAssertion(tenant, client, valid[2])
+
+
+def test_certificate_validity_is_checked_again_when_signing(valid):
+    cert = valid[1]
+    assertion = CertificateAssertion(TENANT, CLIENT, valid[2])
+    assertion._clock = lambda: cert.not_valid_after_utc.timestamp() + 1
+    with pytest.raises(SharePointAuthenticationError, match=TOKEN_ERROR):
+        assertion.token_data()
+
+
+def test_signer_failure_hides_cause_and_material(monkeypatch, valid):
+    assertion = CertificateAssertion(TENANT, CLIENT, valid[2])
+    def failed(*args, **kwargs):
+        raise RuntimeError(CANARY)
+    monkeypatch.setattr('src.sharepoint_auth.jwt.encode', failed)
+    with pytest.raises(SharePointAuthenticationError) as caught:
+        assertion.token_data()
+    assert str(caught.value) == TOKEN_ERROR and caught.value.__cause__ is None
+    assert CANARY not in ''.join(traceback.format_exception(caught.type, caught.value, caught.tb))
+
+
+def test_modes_reject_unknown_mixed_and_incomplete_config(monkeypatch, valid):
+    assert authentication_mode({}) == 'client_secret'
+    for settings in ({'SHAREPOINT_AUTH_MODE': ''}, {'SHAREPOINT_AUTH_MODE': 'auto'},
+                     {'SHAREPOINT_CLIENT_CERTIFICATE_PEM': valid[2]},
+                     {'SHAREPOINT_CLIENT_SECRET': '@Microsoft.KeyVault(SecretUri=synthetic)'},
+                     {'SHAREPOINT_AUTH_MODE': 'certificate', 'SHAREPOINT_CLIENT_SECRET': ' '},
+                     {'SHAREPOINT_AUTH_MODE': 'certificate', 'SHAREPOINT_CLIENT_SECRET': CANARY}):
+        with pytest.raises(SharePointAuthenticationError):
+            authentication_mode(settings)
+    assert authentication_mode({'SHAREPOINT_AUTH_MODE': ' Certificate '}) == 'certificate'
+    with pytest.raises(SharePointAuthenticationError):
+        certificate_credential({'SHAREPOINT_AUTH_MODE': 'certificate'})
+    configure(monkeypatch, '@Microsoft.KeyVault(SecretUri=synthetic)')
+    with pytest.raises(SharePointAuthenticationError):
+        SharePointClient()
+
+
+@pytest.mark.parametrize('client_type', [SharePointClient, SharePointListClient])
+def test_file_list_and_manual_shared_clients_send_assertions_without_redirects(monkeypatch, valid, client_type):
+    configure(monkeypatch, valid[2]); calls = []
+    def post(url, **kwargs):
+        calls.append((url, kwargs))
+        return SimpleNamespace(status_code=200, json=lambda: dict(access_token='synthetic-token', expires_in=3600))
+    monkeypatch.setattr('requests.post', post)
+    client = client_type()
+    assert client._headers() == {'Authorization': 'Bearer synthetic-token'}
+    url, kwargs = calls[0]
+    assert url == 'https://login.microsoftonline.com/' + TENANT + '/oauth2/v2.0/token'
+    assert kwargs['allow_redirects'] is False and kwargs['timeout'] == 15
+    assert 'client_assertion' in kwargs['data'] and 'client_secret' not in kwargs['data']
+    assert client.client_secret == ''
+
+
+@pytest.mark.parametrize('failure', ['transport', 'redirect', 'denied', 'json', 'malformed'])
+def test_token_failures_are_fixed_safe_and_never_fallback(monkeypatch, valid, failure):
+    configure(monkeypatch, valid[2]); calls = []
+    def post(*args, **kwargs):
+        calls.append(kwargs['data'])
+        if failure == 'transport':
+            raise RuntimeError(CANARY)
+        def result():
+            if failure == 'json':
+                raise ValueError(CANARY)
+            return {'error_description': CANARY} if failure == 'malformed' else {}
+        return SimpleNamespace(status_code=302 if failure == 'redirect' else 403 if failure == 'denied' else 200, json=result)
+    monkeypatch.setattr('requests.post', post)
+    client = SharePointClient()
+    with pytest.raises(SharePointAuthenticationError) as caught:
+        client._get_token()
+    assert str(caught.value) == TOKEN_ERROR and caught.value.__cause__ is None
+    assert CANARY not in ''.join(traceback.format_exception(caught.type, caught.value, caught.tb))
+    assert len(calls) == 1 and all('client_secret' not in v for v in calls)
+    assert client._token == '' and client._token_expiry == 0
+
+
+def test_serialized_refresh_cache_and_new_nonce(monkeypatch, valid):
+    configure(monkeypatch, valid[2]); calls = []
+    def post(*args, **kwargs):
+        calls.append(kwargs['data']['client_assertion']); time.sleep(0.01)
+        return SimpleNamespace(status_code=200, json=lambda: dict(access_token='synthetic-token', expires_in=3600))
+    monkeypatch.setattr('requests.post', post)
+    client = SharePointClient()
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        assert list(pool.map(lambda _: client._get_token(), range(5))) == ['synthetic-token'] * 5
+    assert len(calls) == 1
+    client._token_expiry = 0
+    assert client._get_token() == 'synthetic-token' and len(calls) == 2 and calls[0] != calls[1]
+
+
+def test_legacy_password_request_remains_default(monkeypatch):
+    monkeypatch.setenv('SHAREPOINT_CLIENT_SECRET', 'synthetic-password'); calls = []
+    def post(*args, **kwargs):
+        calls.append(kwargs['data'])
+        return SimpleNamespace(raise_for_status=lambda: None,
+                               json=lambda: dict(access_token='synthetic-token', expires_in=3600))
+    monkeypatch.setattr('requests.post', post)
+    assert SharePointClient()._get_token() == 'synthetic-token'
+    assert calls[0]['client_secret'] == 'synthetic-password' and 'client_assertion' not in calls[0]
+
+
+def test_cli_configuration_accepts_certificate_without_password(monkeypatch, valid):
+    from src.config import Config
+    configure(monkeypatch, valid[2]); monkeypatch.setattr(Config, 'TEST_MODE', False)
+    for field in ('ANTHROPIC_API_KEY', 'SHAREPOINT_SITE_ID', 'SHAREPOINT_DRIVE_ID', 'MCP_INTERNAL_SECRET'):
+        monkeypatch.setenv(field, 'synthetic')
+    Config.validate()
+    monkeypatch.setenv('SHAREPOINT_CLIENT_SECRET', CANARY)
+    with pytest.raises(SharePointAuthenticationError, match=CONFIG_ERROR):
+        Config.validate()

@@ -10,6 +10,7 @@ from typing import List, Tuple
 import requests
 from src.deployment_controls import writable
 from src.graph_reads import GraphReads
+from src.sharepoint_auth import certificate_credential, SharePointAuthenticationError, TOKEN_ERROR
 
 
 class SharePointClient:
@@ -21,6 +22,11 @@ class SharePointClient:
         self.tenant_id = os.getenv("SHAREPOINT_TENANT_ID", "")
         self.client_id = os.getenv("SHAREPOINT_CLIENT_ID", "")
         self.client_secret = os.getenv("SHAREPOINT_CLIENT_SECRET", "")
+        self._certificate_credential = certificate_credential()
+        if self._certificate_credential is not None:
+            self.tenant_id = self._certificate_credential.tenant_id
+            self.client_id = self._certificate_credential.client_id
+            self.client_secret = ''
         self.drive_id = os.getenv("SHAREPOINT_DRIVE_ID", "")
         self._token: str = ""
         self._token_expiry: float = 0.0
@@ -36,6 +42,8 @@ class SharePointClient:
     def _get_token_locked(self) -> str:
         if self._token and time.time() < self._token_expiry - 60:
             return self._token
+        if self._certificate_credential is not None:
+            return self._get_certificate_token_locked()
         url = f"https://login.microsoftonline.com/{self.tenant_id}/oauth2/v2.0/token"
         resp = requests.post(
             url,
@@ -52,6 +60,25 @@ class SharePointClient:
         self._token = data["access_token"]
         self._token_expiry = time.time() + data["expires_in"]
         return self._token
+
+    def _get_certificate_token_locked(self) -> str:
+        try:
+            response = requests.post(self._certificate_credential.token_url,
+                                     data=self._certificate_credential.token_data(),
+                                     timeout=15, allow_redirects=False)
+            if response.status_code != 200:
+                raise ValueError()
+            result = response.json()
+            token, lifetime = result.get('access_token'), result.get('expires_in')
+            if (not isinstance(token, str) or not token or isinstance(lifetime, bool)
+                    or not isinstance(lifetime, int) or not 0 < lifetime <= 86400
+                    or result.get('token_type', 'Bearer').lower() != 'bearer'):
+                raise ValueError()
+            self._token, self._token_expiry = token, time.time() + lifetime
+            return token
+        except Exception:
+            self._token, self._token_expiry = '', 0.0
+            raise SharePointAuthenticationError(TOKEN_ERROR) from None
 
     def _headers(self) -> dict:
         return {"Authorization": f"Bearer {self._get_token()}"}

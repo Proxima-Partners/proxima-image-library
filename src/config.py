@@ -94,6 +94,8 @@ class Config:
     SHAREPOINT_TENANT_ID = os.getenv("SHAREPOINT_TENANT_ID", "")
     SHAREPOINT_CLIENT_ID = os.getenv("SHAREPOINT_CLIENT_ID", "")
     SHAREPOINT_CLIENT_SECRET = os.getenv("SHAREPOINT_CLIENT_SECRET", "")
+    SHAREPOINT_AUTH_MODE = os.getenv("SHAREPOINT_AUTH_MODE", "client_secret")
+    SHAREPOINT_CLIENT_CERTIFICATE_PEM = os.getenv("SHAREPOINT_CLIENT_CERTIFICATE_PEM", "")
     SHAREPOINT_DRIVE_ID = os.getenv("SHAREPOINT_DRIVE_ID", "")
     SHAREPOINT_SITE_ID = os.getenv("SHAREPOINT_SITE_ID", "")
     SHAREPOINT_LIST_NAME = os.getenv("SHAREPOINT_LIST_NAME", "Assets")
@@ -136,6 +138,10 @@ class Config:
     @staticmethod
     def validate():
         """Validate that all required configuration is set."""
+        from src.sharepoint_auth import authentication_mode, certificate_credential
+        mode = authentication_mode()
+        if mode == 'certificate':
+            certificate_credential()
         if Config.TEST_MODE:
             if not os.getenv("ANTHROPIC_API_KEY"):
                 raise ValueError("Missing required environment variable: ANTHROPIC_API_KEY")
@@ -145,11 +151,12 @@ class Config:
             "ANTHROPIC_API_KEY",
             "SHAREPOINT_TENANT_ID",
             "SHAREPOINT_CLIENT_ID",
-            "SHAREPOINT_CLIENT_SECRET",
             "SHAREPOINT_SITE_ID",
             "SHAREPOINT_DRIVE_ID",
             "MCP_INTERNAL_SECRET",
         ]
+        if mode == 'client_secret':
+            required.append('SHAREPOINT_CLIENT_SECRET')
         missing = [key for key in required if not os.getenv(key)]
         if missing:
             raise ValueError(f"Missing required environment variables: {', '.join(missing)}")
