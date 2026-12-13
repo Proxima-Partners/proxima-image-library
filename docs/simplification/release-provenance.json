@@ -1,0 +1,32 @@
+{
+  "date": "2026-12-13",
+  "correctedLocalCandidate": {
+    "sourceCommit": "188343357dfec538714759624ca65d82f12f8d2b",
+    "sourceInventorySha256": "eef336b3cedb2ae5a7df3964facf0a69a25114c94f92c55ee4bb06c43dbcfd64",
+    "imageTag": "image-library:simplified-desktop-candidate-20261213",
+    "localImageId": "sha256:c0a5827c40499956292dadd0b574aba85eff69295843bb42a87deaa7b9c92d94",
+    "platform": "linux/amd64",
+    "targetRuntimeTestsPassed": 1399,
+    "staffJavaScriptTestsPassed": 6,
+    "runtimeStartupIdentityShutdown": "passed",
+    "published": false,
+    "registryDigest": null
+  },
+  "priorPublishedPilot": {
+    "image": "proximaimagelibrary.azurecr.io/image-library@sha256:f35b1b4a1270746e0257c6a8946d77cb81baacf043eb4e80b5784f3a703f1bd6",
+    "sourceInventorySha256": "5854d220ffefcd746b474bee0b02b3be17d63a884ede1f18e2cb5191126fbb1f",
+    "targetRuntimeTestsPassed": 1397,
+    "hostedHttpAssertionsPassed": 12,
+    "finalState": "Stopped",
+    "finalReplicas": 0
+  },
+  "pete": {
+    "branch": "implementation/library-neutral-integration",
+    "commit": "b1eb61b791cfa6fbf08a3fd43d9e55b4c712209c",
+    "focusedImageTestsPassed": 34,
+    "catalogTools": 167,
+    "exactLockCi": "https://github.com/Proxima-Partners/proxima-pete-mcp/actions/runs/49148357252",
+    "ciConclusion": "success",
+    "productionDeployment": false
+  }
+}

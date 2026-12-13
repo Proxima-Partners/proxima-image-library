@@ -10,17 +10,19 @@ The original Image Library checkout at `/Users/mike-j4c/Projects/proxima-image-l
 
 ## Product scope
 
-Read [the accepted scope](docs/simplification/README.md), [implementation status](SIMPLIFICATION_STATUS.md), [independent integration review](INTEGRATION_REVIEW.md), and [Manager coverage](manager/FEATURE_MATRIX.md). Staff search/review/downloads, the Mac Manager and provider-neutral Pete are distinct surfaces. SharePoint remains authoritative. Keep Standard/Hero/Original, PNG/WebP, no upscaling, and three Recently Added rows with up to30 approved items.
+Read [the accepted scope](docs/simplification/README.md), [implementation status](SIMPLIFICATION_STATUS.md), [independent integration review](INTEGRATION_REVIEW.md), and [Manager coverage](manager/FEATURE_MATRIX.md). Staff search/review/downloads, the Mac Manager and provider-neutral Pete are distinct surfaces. SharePoint remains authoritative. Keep Standard/Hero/Original, PNG/WebP, no upscaling, and three Recently Added rows with up to 30 approved items.
 
 ## Current state
 
-The exact previously published image is `proximaimagelibrary.azurecr.io/image-library@sha256:f35b1b4a1270746e0257c6a8946d77cb81baacf043eb4e80b5784f3a703f1bd6`, with source inventory hash `5854d220ffefcd746b474bee0b02b3be17d63a884ede1f18e2cb5191126fbb1f`. Its Linux/amd64 suite passed1,397 tests, and its staff JavaScript suite passed6.
+The exact previously published image is `proximaimagelibrary.azurecr.io/image-library@sha256:f35b1b4a1270746e0257c6a8946d77cb81baacf043eb4e80b5784f3a703f1bd6`, with source inventory hash `5854d220ffefcd746b474bee0b02b3be17d63a884ede1f18e2cb5191126fbb1f`. Its Linux/amd64 suite passed 1,397 tests, and its staff JavaScript suite passed 6.
 
-The private pilot passed12 hosted HTTP assertions across accepted startup/restart cycles. It is Stopped with zero replicas and no ingress. Existing identity reuse required no new identity or role grant. Production remains running, and legacy remains stopped. Do not start either pilot or legacy as an automatic resume action.
+The private pilot passed 12 hosted HTTP assertions across accepted startup/restart cycles. It is Stopped with zero replicas and no ingress. Existing identity reuse required no new identity or role grant. Production remains running, and legacy remains stopped. Do not start either pilot or legacy as an automatic resume action.
 
-Two final contract corrections were made before this checkpoint: the library reports the count of deduplicated gallery candidates, and Pete accepts a genuine empty result without a gallery URL. Pete also no longer advertises an unimplemented retrieval instruction. These corrections are newer than the published pilot artifact. Treat that digest as prior evidence, not as a build of the corrected source. The final local validation receipt will be added before publication of this checkpoint.
+Two final contract corrections were made before this checkpoint: the library reports the count of deduplicated gallery candidates, and Pete accepts a genuine empty result without a gallery URL. Pete also no longer advertises an unimplemented retrieval instruction. These corrections are newer than the published pilot artifact. Treat that digest as prior evidence, not as a build of the corrected source.
 
-Pete's feature commit is based on current main and excludes an unrelated earlier Zoom commit. Its generated catalog changes only the intended article-tool definition. Focused image tests pass34/34 and the167-tool catalog snapshot matches. Existing local direct dependencies match the lockfile, but five transitive versions differ; the normal branch CI uses npm ci for exact-lock verification. No production Pete deployment occurred. The backend's neutral route must be accepted before deploying its Pete caller.
+The corrected library source was committed as `188343357dfec538714759624ca65d82f12f8d2b` and built locally as `image-library:simplified-desktop-candidate-20261213`. Its local image ID is `sha256:c0a5827c40499956292dadd0b574aba85eff69295843bb42a87deaa7b9c92d94`; source inventory hash is `eef336b3cedb2ae5a7df3964facf0a69a25114c94f92c55ee4bb06c43dbcfd64`. It passed **1,399 target-runtime tests**, six staff JavaScript tests, readiness/build-identity checks and clean SIGTERM shutdown, with no network for runtime tests/smoke checks. It is **unpublished** and has no verified registry digest. Later documentation commits do not change these runtime inputs. See [provenance](docs/simplification/release-provenance.json).
+
+Pete's feature commit `b1eb61b791cfa6fbf08a3fd43d9e55b4c712209c` is based on main `ccbd9b3601f46765c45ab8ba6571fc008053e4f6` and excludes an unrelated earlier Zoom commit. Its generated catalog changes only the intended article-tool definition. Focused image tests pass 34/34 and the 167-tool catalog snapshot matches. Existing local direct dependencies match the lockfile, but five transitive versions differ; [branch CI](https://github.com/Proxima-Partners/proxima-pete-mcp/actions/runs/49148357252) passed with npm ci and authoritative source validation, providing exact-lock verification. No production Pete deployment occurred. The backend's neutral route must be accepted before deploying its Pete caller.
 
 ## Next useful work
 
@@ -31,6 +33,8 @@ The user approved local implementation, multiple agents, unattended progress, th
 ## Local evidence and tools
 
 Detailed records are preserved at `/Users/mike-j4c/Documents/Codex/2026-12-12/image-library-azure-review` and `/Users/mike-j4c/Documents/Codex/2026-12-13/image-library-hosted-pilot-review`. The latter contains `hosted-pilot-results.md`, `hosted-pilot-acceptance.json`, the execution journal and the exact private-pilot tools. These are completed execution records, not standing permission to replay cloud operations.
+
+The corrected local build's complete receipt, build log, runtime smoke and private Desktop checkpoint are in `/Users/mike-j4c/Documents/Codex/2026-12-13/image-library-desktop-handoff`. The repository is public; full operational evidence stays in those local review folders. The source and concise handoff are committed on implementation branches, with no merge or deployment implied.
 
 The native review package is `Image Library Manager Review.app` in the December12 review folder. It bundles hashed source, still uses the existing Python environment and is unsigned. It is a prior review package, not a standalone distribution. Do not commit app bundles, secrets, databases, private execution logs or virtual environments.
 
