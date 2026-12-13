@@ -233,7 +233,7 @@
       letter-spacing: 0.08em; color: var(--muted); margin-bottom: 16px;
     }
     #recent-strip {
-      display: grid; grid-template-rows: repeat(2, auto); grid-auto-flow: column;
+      display: grid; grid-template-rows: repeat(3, auto); grid-auto-flow: column;
       grid-auto-columns: 148px; gap: 12px;
       overflow-x: auto; padding-bottom: 8px;
     }
@@ -510,6 +510,16 @@
       font-size: 13px; font-weight: 700; cursor: pointer; font-family: inherit;
     }
     .wm-got-it:hover { background: var(--accent-hover); }
+    button.cat-tile, button.recent-card, button.img-card, button.sidebar-item, button.tag-chip { font: inherit; color: inherit; text-align: left; cursor: pointer; }
+    button.cat-tile, button.recent-card, button.img-card { padding: 0; border: 1px solid var(--border); }
+    button.sidebar-item { display: block; width: 100%; border: 0; background: transparent; }
+    button.tag-chip { border: 0; }
+    :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+    #rendition-controls { display: grid; gap: 10px; margin-top: 10px; }
+    #rendition-controls label { display: grid; grid-template-columns: 90px 1fr; align-items: center; }
+    #rendition-controls select { padding: 9px; font: inherit; border: 1px solid var(--border); border-radius: 6px; }
+    #rendition-message { font-size: 13px; color: var(--muted); }
+    @media (max-width: 700px) { header { flex-wrap: wrap; height: auto; padding: 10px; } #sidebar { width: 135px; } #grid { grid-template-columns: repeat(auto-fill, minmax(125px, 1fr)); } }
   </style>
 </head>
 <body>
@@ -550,11 +560,11 @@
 </header>
 
 <!-- ── Welcome modal ── -->
-<div id="welcome-overlay" style="display:none;">
+<div id="welcome-overlay" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="welcome-title">
   <div id="welcome-modal">
     <div class="wm-logo-row">
       <img src="/static/logo.png" alt="Proxima" />
-      <h2>Welcome to Proxima</h2>
+      <h2 id="welcome-title">Welcome to Proxima</h2>
     </div>
     <p class="wm-subtitle">
       A central hub for photography, graphics, and stock images —
@@ -567,7 +577,7 @@
       </div>
       <div class="wm-card">
         <div class="wm-card-title">Upload Images</div>
-        <div class="wm-card-desc">Drop photos on the <a href="/upload">Upload page</a>. Claude generates alt text, tags, and category automatically.</div>
+        <div class="wm-card-desc">Drop photos on the <a href="/upload">Upload page</a>. Image analysis generates alt text, tags, and category automatically.</div>
       </div>
       <div class="wm-card">
         <div class="wm-card-title">Stock Search</div>
@@ -635,16 +645,16 @@
       <div class="sidebar-section">
         <div class="sidebar-heading">Status</div>
         <div id="status-list">
-          <div class="sidebar-item active" data-status="">All</div>
-          <div class="sidebar-item" data-status="pending-review">Pending review</div>
-          <div class="sidebar-item" data-status="reviewed">Reviewed</div>
-          <div class="sidebar-item" data-status="archived">Archived</div>
+          {% if is_admin %}<button class="sidebar-item" data-status="">All statuses</button>
+          <button class="sidebar-item" data-status="pending-review">Pending review</button>{% endif %}
+          <button class="sidebar-item active" data-status="approved">Approved</button>
+          {% if is_admin %}<button class="sidebar-item" data-status="archived">Archived</button>{% endif %}
         </div>
       </div>
     </nav>
     <div id="main">
       <div id="grid">
-        <div id="grid-status"><div class="spinner"></div>Loading library…</div>
+        <div id="grid-status" role="status"><div class="spinner"></div>Loading library…</div>
       </div>
       <div id="grid-pagination" class="hidden">
         <span id="grid-load-info"></span>
@@ -656,7 +666,7 @@
 </div>
 
 <!-- ── Detail modal ── -->
-<div id="detail-overlay">
+<div id="detail-overlay" role="dialog" aria-modal="true" aria-labelledby="detail-filename" aria-hidden="true">
   <div id="detail-panel">
     <div id="detail-img-wrap">
       <img id="detail-img" src="" alt="" />
@@ -689,26 +699,26 @@
       <div class="detail-field" id="detail-variations-wrap" style="display:none;">
         <label>Available Variations</label>
         <div id="detail-variations"></div>
+        <p id="detail-rights" role="status"></p>
+        <div id="rendition-controls">
+          <label for="image-size">Image size<select id="image-size" disabled></select></label>
+          <label for="image-format">File format<select id="image-format" disabled></select></label>
+          <p id="rendition-message" role="status">Loading available versions…</p>
+          <button id="rendition-retry" class="btn btn-ghost" type="button" hidden>Retry version details</button>
+        </div>
       </div>
       <div id="detail-actions">
         <button class="btn btn-primary" id="btn-copy">Copy path</button>
         <button class="btn btn-ghost" id="btn-open">Download</button>
         <button class="btn btn-ghost" id="btn-show-similar">Show Similar</button>
         <button class="btn btn-ghost" id="btn-search-stock">Search Stock</button>
-        <button class="btn btn-danger" id="btn-delete" style="margin-left:auto;">Delete</button>
+        {% if is_admin %}<button class="btn btn-ghost" id="btn-manager-task" style="margin-left:auto;">Save task for Manager</button>{% endif %}
       </div>
-      <div id="detail-delete-confirm" style="display:none; margin-top:10px; padding:10px; background:#fff3f3; border:1px solid #fca5a5; border-radius:6px; font-size:13px;">
-        <span>Delete this image and its files? This cannot be undone.</span>
-        <div style="margin-top:8px; display:flex; gap:8px;">
-          <button class="btn btn-danger" id="btn-delete-confirm">Yes, delete</button>
-          <button class="btn btn-ghost" id="btn-delete-cancel">Cancel</button>
-        </div>
-      </div>
+      <p id="manager-task-status" role="status"></p>
     </div>
   </div>
 </div>
 
-<script src="{{ url_for('static', filename='review-badge.js') }}"></script>
 <script>
 (function () {
   // ── State ──────────────────────────────────────────────────────────────────
@@ -717,9 +727,11 @@
   let allTags       = [];
   let activeFolders = new Set();
   let activeTags    = new Set();
-  let activeStatus  = '';
+  let activeStatus  = 'approved';
   let searchQ       = '';
   let currentImage  = null;
+  let detailRequest = 0, detailReturnFocus = null, renditionOptions = [], chosenDownload = null;
+  let libraryState = 'loading';
   let inBrowseMode  = false;
   const PAGE_SIZE   = 60;
   let visibleCount  = PAGE_SIZE;
@@ -758,25 +770,45 @@
   }
 
   // ── Boot ───────────────────────────────────────────────────────────────────
-  Promise.all([
-    fetch('/api/images').then(r => r.json()),
-    fetch('/api/folders').then(r => r.json()),
-    fetch('/api/tags').then(r => r.json()),
-  ]).then(([imgData, folderData, tagData]) => {
-    allImages  = imgData.images || [];
-    allFolders = folderData.folders || [];
-    allTags    = tagData.tags || [];
-    renderFolders(allFolders);
-    renderTagStrip(allTags);
-    renderCategoryTiles(allFolders);
-    renderRecentStrip();
-  }).catch(() => {
-    document.getElementById('grid-status').textContent = 'Could not load library.';
-  });
+  async function loadLibrary() {
+    libraryState = 'loading';
+    renderGrid();
+    try {
+      const [imgData, folderData, tagData] = await Promise.all(
+        ['/api/images', '/api/folders', '/api/tags'].map(async url => {
+          const response = await fetch(url);
+          if (!response.ok) throw new Error('Library unavailable');
+          return response.json();
+        })
+      );
+      allImages = imgData.images || [];
+      allFolders = folderData.folders || [];
+      allTags = tagData.tags || [];
+      libraryState = 'ready';
+      renderFolders(allFolders); renderTagStrip(allTags); renderCategoryTiles(allFolders); renderRecentStrip();
+    } catch (_) { libraryState = 'error'; }
+    renderGrid();
+  }
+  loadLibrary();
 
-  const reviewBadgePoller = createReviewBadgePoller({ document, window, fetch });
-  function refreshReviewBadge() { return reviewBadgePoller.refresh(); }
-  reviewBadgePoller.start();
+  // Refresh on opening and returning. Idle pages make no background requests.
+  let badgePending = false;
+  async function refreshReviewBadge() {
+    if (badgePending || document.visibilityState === 'hidden') return;
+    badgePending = true;
+    try {
+      const response = await fetch('/api/pending-count', { redirect: 'error' });
+      if (!response.ok) return;
+      const data = await response.json();
+      const b = document.getElementById('review-badge');
+      if (b && Number.isSafeInteger(data.count) && data.count >= 0) {
+        b.textContent = String(data.count); b.style.display = data.count ? '' : 'none';
+      }
+    } catch (_) {} finally { badgePending = false; }
+  }
+  document.addEventListener('visibilitychange', refreshReviewBadge);
+  window.addEventListener('pageshow', refreshReviewBadge);
+  refreshReviewBadge();
 
   // ── Hero ───────────────────────────────────────────────────────────────────
   function renderCategoryTiles(folders) {
@@ -785,10 +817,10 @@
     el.innerHTML = folders.map(f => {
       const label = f.name === '.' ? 'Root' : f.name.split('/').pop();
       const color = tileColor(label);
-      return `<div class="cat-tile" data-folder="${esc(f.name)}" style="--tile-color:${color}">
+      return `<button type="button" class="cat-tile" data-folder="${esc(f.name)}" style="--tile-color:${color}">
         <div class="cat-tile-name">${esc(label)}</div>
         <div class="cat-tile-count">${f.count} image${f.count === 1 ? '' : 's'}</div>
-      </div>`;
+      </button>`;
     }).join('');
     el.querySelectorAll('.cat-tile').forEach(tile => {
       tile.addEventListener('click', () => {
@@ -812,17 +844,17 @@
 
   function renderRecentStrip() {
     const el = document.getElementById('recent-strip');
-    const recent = allImages.filter(img => img.location && !['rejected', 'archived', 'ingested'].includes(img.status)).slice(-20).reverse();
+    const recent = allImages.filter(img => img.location && img.status === 'approved').slice(-30).reverse();
     if (!recent.length) {
       document.getElementById('recent-section').style.display = 'none';
       return;
     }
     el.innerHTML = recent.map((img, i) =>
-      `<div class="recent-card" data-ridx="${i}">
+      `<button type="button" class="recent-card" data-ridx="${i}">
         <img src="/thumbnail?path=${encodeURIComponent(img.location)}" alt="${esc(img.alt_text)}" loading="lazy"
              onerror="this.style.background='#e5e7eb'" />
         <div class="recent-card-label">${esc(img.filename)}</div>
-      </div>`
+      </button>`
     ).join('');
     el.querySelectorAll('.recent-card').forEach(card => {
       card.addEventListener('click', () => openDetail(recent[+card.dataset.ridx]));
@@ -859,7 +891,7 @@
 
   function exitBrowse() {
     inBrowseMode = false;
-    searchQ = ''; activeFolders.clear(); activeTags.clear(); activeStatus = '';
+    searchQ = ''; activeFolders.clear(); activeTags.clear(); activeStatus = 'approved';
     syncHeaderSearch('');
     heroInput.value = '';
     document.getElementById('browse-view').classList.add('hidden');
@@ -870,7 +902,7 @@
       i.classList.toggle('active', i.dataset.folder === '');
     });
     document.getElementById('status-list').querySelectorAll('.sidebar-item').forEach(i => {
-      i.classList.toggle('active', i.dataset.status === '');
+      i.classList.toggle('active', i.dataset.status === 'approved');
     });
     renderTagStrip(allTags);
   }
@@ -903,10 +935,10 @@
   function renderFolders(folders) {
     const el = document.getElementById('folder-list');
     const total = folders.reduce((s, f) => s + f.count, 0);
-    let html = `<div class="sidebar-item active" data-folder="">All <span class="sidebar-badge">${total}</span></div>`;
+    let html = `<button class="sidebar-item active" data-folder="">All <span class="sidebar-badge">${total}</span></button>`;
     folders.forEach(f => {
       const label = f.name === '.' ? 'Root' : f.name.split('/').pop();
-      html += `<div class="sidebar-item" data-folder="${esc(f.name)}">${esc(label)} <span class="sidebar-badge">${f.count}</span></div>`;
+      html += `<button class="sidebar-item" data-folder="${esc(f.name)}">${esc(label)} <span class="sidebar-badge">${f.count}</span></button>`;
     });
     el.innerHTML = html;
     el.querySelectorAll('.sidebar-item').forEach(item => {
@@ -949,7 +981,7 @@
     let html = activeTags.size ? `<button class="tag-clear" id="tag-clear-btn">Clear filters</button>` : '';
     tags.forEach(({ name: t, count }) => {
       const active = activeTags.has(t) ? ' active' : '';
-      html += `<span class="tag-chip${active}" data-tag="${esc(t)}">${esc(t)}<span class="tag-count">${count}</span></span>`;
+      html += `<button class="tag-chip${active}" aria-pressed="${activeTags.has(t)}" data-tag="${esc(t)}">${esc(t)}<span class="tag-count">${count}</span></button>`;
     });
     el.innerHTML = html;
     el.querySelectorAll('.tag-chip').forEach(chip => {
@@ -973,6 +1005,16 @@
 
   // ── Grid ───────────────────────────────────────────────────────────────────
   function renderGrid() {
+    if (libraryState !== 'ready') {
+      const grid = document.getElementById('grid');
+      document.getElementById('grid-pagination').classList.add('hidden');
+      document.getElementById('browse-result-count').textContent = '';
+      grid.innerHTML = libraryState === 'loading'
+        ? '<div id="grid-status" role="status">Searching the library…</div>'
+        : '<div id="grid-status" role="alert">Could not load the library. Your search has been kept. <button id="library-retry" type="button">Try again</button></div>';
+      document.getElementById('library-retry')?.addEventListener('click', loadLibrary);
+      return;
+    }
     const filterKey = buildFilterKey();
     if (filterKey !== lastFilterKey) {
       visibleCount = PAGE_SIZE;
@@ -1014,12 +1056,12 @@
     grid.innerHTML = visible.map((img, i) => {
       const dot = img.status && img.status !== 'approved'
         ? `<span class="status-dot ${esc(img.status)}" title="${esc(img.status)}"></span>` : '';
-      return `<div class="img-card" data-idx="${i}">
+      return `<button type="button" class="img-card" data-idx="${i}">
         <img src="/thumbnail?path=${encodeURIComponent(img.location)}" alt="${esc(img.alt_text)}" loading="lazy"
              onerror="this.style.background='#e5e7eb'" />
         ${dot}
         <div class="img-card-label">${esc(img.filename)}</div>
-      </div>`;
+      </button>`;
     }).join('');
 
     grid.querySelectorAll('.img-card').forEach(card => {
@@ -1042,6 +1084,18 @@
   // ── Detail modal ───────────────────────────────────────────────────────────
   function openDetail(img) {
     currentImage = img;
+    const request = ++detailRequest;
+    if (!document.getElementById('detail-overlay').classList.contains('open')) detailReturnFocus = document.activeElement;
+    renditionOptions = []; chosenDownload = null;
+    document.getElementById('image-size').innerHTML = '';
+    document.getElementById('image-format').innerHTML = '';
+    document.getElementById('image-size').disabled = true;
+    document.getElementById('image-format').disabled = true;
+    document.getElementById('btn-open').disabled = true;
+    document.getElementById('rendition-message').textContent = 'Loading available versions…';
+    document.getElementById('rendition-retry').hidden = true;
+    document.getElementById('detail-rights').textContent = 'Checking recorded rights…';
+    document.getElementById('manager-task-status').textContent = '';
     document.getElementById('detail-img').src  = '/image?path=' + encodeURIComponent(img.location);
     document.getElementById('detail-img').alt  = img.alt_text || '';
     document.getElementById('detail-filename').textContent = img.filename || '';
@@ -1055,12 +1109,15 @@
     document.getElementById('btn-show-similar').style.display = tags.length ? '' : 'none';
     document.getElementById('btn-copy').textContent = 'Copy path';
     document.getElementById('detail-overlay').classList.add('open');
+    document.getElementById('detail-overlay').setAttribute('aria-hidden', 'false');
+    document.getElementById('detail-close').focus();
     fetch('/api/image-info?path=' + encodeURIComponent(img.location))
-      .then(r => r.json()).then(d => {
+      .then(r => { if (!r.ok) throw new Error(); return r.json(); }).then(d => {
+        if (request !== detailRequest || currentImage !== img) return;
         document.getElementById('detail-dims').textContent = d.width
           ? `${d.width} × ${d.height} px · ${d.file_size || ''}`
           : 'Unknown';
-      }).catch(() => { document.getElementById('detail-dims').textContent = 'Unknown'; });
+      }).catch(() => { if (request === detailRequest && currentImage === img) document.getElementById('detail-dims').textContent = 'Dimensions unavailable'; });
 
     const sourceWrap = document.getElementById('detail-source-wrap');
     const sourceEl = document.getElementById('detail-source');
@@ -1071,42 +1128,89 @@
     variationsWrap.style.display = 'none';
     variationsEl.innerHTML = '';
     fetch('/api/image/variations?path=' + encodeURIComponent(img.location))
-      .then(r => r.json()).then(d => {
-        const variations = d.variations || [];
-        if (variations.length) {
-          variationsEl.innerHTML = variations.map(v => `
-            <div class="variation-row">
-              <span class="variation-label">${esc(v.label)}</span>
-              <span class="variation-dims">${v.width && v.height ? `${v.width} × ${v.height} px` : ''}${v.fileSize ? ' · ' + esc(v.fileSize) : ''}</span>
-              <span class="variation-downloads">
-                <span class="variation-dl">Download</span>
-                ${(v.downloads || [{label: 'File', url: v.url}]).map(dl =>
-                  `<a href="${esc(dl.url)}" download>${esc(dl.label)}</a>`).join('')}
-              </span>
-            </div>
-          `).join('');
-          variationsWrap.style.display = '';
-        }
+      .then(r => { if (!r.ok) throw new Error(); return r.json(); }).then(d => {
+        if (request !== detailRequest || currentImage !== img) return;
+        renditionOptions = (d.variations || []).filter(v => (v.downloads || []).length);
+        const sizeSelect = document.getElementById('image-size');
+        const keys = ['standard', 'hero', 'original'];
+        sizeSelect.innerHTML = keys.map(key => {
+          const v = renditionOptions.find(item => item.key === key);
+          return '<option value="' + key + '"' + (v ? '' : ' disabled') + '>'
+            + key[0].toUpperCase() + key.slice(1) + (v ? '' : ' — unavailable') + '</option>';
+        }).join('');
+        sizeSelect.disabled = !renditionOptions.length;
+        sizeSelect.value = (renditionOptions.find(v => v.key === 'standard') || renditionOptions[0] || {}).key || '';
+        variationsWrap.style.display = '';
+        document.getElementById('detail-variations').innerHTML = '';
+        updateRenditionFormats();
 
+        const rights = d.rights;
+        document.getElementById('detail-rights').textContent = rights
+          ? 'Rights verification: ' + rights.verificationStatus + '. License: ' + rights.licenseType + '. Expiration: ' + rights.expiration + '. Check the license covers your intended use.'
+          : 'Rights information is not recorded. Ask an administrator to verify your intended use.';
         const src = d.source;
         if (src && src.sourceUrl) {
           const bits = [src.provider, src.attribution].filter(Boolean).join(' — ');
           sourceEl.innerHTML = `${bits ? esc(bits) + ' · ' : ''}<a href="${esc(src.sourceUrl)}" target="_blank" rel="noopener">${esc(src.sourceUrl)}</a>`;
           sourceWrap.style.display = '';
         }
-      }).catch(() => {});
+      }).catch(() => {
+        if (request !== detailRequest || currentImage !== img) return;
+        variationsWrap.style.display = '';
+        document.getElementById('rendition-message').textContent = 'Could not load available versions. Retry before downloading.';
+        document.getElementById('rendition-retry').hidden = false;
+      });
   }
+
+  function updateRenditionFormats() {
+    const v = renditionOptions.find(item => item.key === document.getElementById('image-size').value);
+    const select = document.getElementById('image-format');
+    const previous = select.value;
+    select.innerHTML = ((v && v.downloads) || []).map(d => '<option value="' + esc(d.label) + '">' + esc(d.label) + '</option>').join('');
+    select.disabled = !v || v.key === 'original';
+    if (v && v.downloads.some(d => d.label === previous)) select.value = previous;
+    updateRenditionDownload();
+  }
+  function updateRenditionDownload() {
+    const v = renditionOptions.find(item => item.key === document.getElementById('image-size').value);
+    chosenDownload = v && v.downloads.find(d => d.label === document.getElementById('image-format').value);
+    const msg = document.getElementById('rendition-message');
+    if (!chosenDownload) { msg.textContent = 'No available versions. Ask an administrator to check this image.'; document.getElementById('btn-open').disabled = true; return; }
+    const normalizeFormat = value => String(value).toLowerCase().replace(/^jpeg$/, 'jpg');
+    const ownFormat = normalizeFormat(v.format || (v.key === 'original' ? chosenDownload.label : 'webp'));
+    const size = chosenDownload.fileSize || (ownFormat === normalizeFormat(chosenDownload.label) ? v.fileSize : null);
+    msg.textContent = (v.width && v.height ? v.width + ' × ' + v.height + ' px. ' : '')
+      + (size && size !== '0 B' ? 'File size ' + size + '.' : 'File size unavailable until conversion completes.')
+      + (v.key === 'original' ? ' Original format is unchanged.' : '');
+    document.getElementById('btn-open').textContent = 'Download ' + chosenDownload.label;
+    document.getElementById('btn-open').disabled = false;
+  }
+  document.getElementById('image-size').addEventListener('change', updateRenditionFormats);
+  document.getElementById('image-format').addEventListener('change', updateRenditionDownload);
+  document.getElementById('rendition-retry').addEventListener('click', () => { if (currentImage) openDetail(currentImage); });
 
   function closeDetail() {
     document.getElementById('detail-overlay').classList.remove('open');
-    currentImage = null;
+    currentImage = null; ++detailRequest; chosenDownload = null;
+    document.getElementById('detail-overlay').setAttribute('aria-hidden', 'true');
+    detailReturnFocus?.focus();
   }
 
   document.getElementById('detail-close').addEventListener('click', closeDetail);
   document.getElementById('detail-overlay').addEventListener('click', e => {
     if (e.target === document.getElementById('detail-overlay')) closeDetail();
   });
-  document.addEventListener('keydown', e => { if (e.key === 'Escape') closeDetail(); });
+  document.addEventListener('keydown', e => {
+    const overlay = document.getElementById('detail-overlay');
+    if (!overlay.classList.contains('open')) return;
+    if (e.key === 'Escape') closeDetail();
+    if (e.key === 'Tab') {
+      const controls = [...overlay.querySelectorAll('button, select, a[href]')].filter(el => !el.disabled && el.offsetParent !== null);
+      const first = controls[0], last = controls[controls.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last?.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus(); }
+    }
+  });
   document.getElementById('btn-copy').addEventListener('click', () => {
     if (!currentImage) return;
     navigator.clipboard.writeText(currentImage.location).then(() => {
@@ -1116,10 +1220,10 @@
     });
   });
   document.getElementById('btn-open').addEventListener('click', () => {
-    if (!currentImage) return;
+    if (!currentImage || !chosenDownload) return;
     const a = document.createElement('a');
-    a.href = '/image?path=' + encodeURIComponent(currentImage.location);
-    a.download = currentImage.filename || '';
+    a.href = chosenDownload.url;
+    a.download = ''; // Respect the exact rendition's server filename and extension.
     a.target = '_blank';
     a.rel = 'noopener';
     document.body.appendChild(a);
@@ -1135,13 +1239,13 @@
     searchQ = '';
     syncHeaderSearch('');
     activeFolders.clear();
-    activeStatus = '';
+    activeStatus = 'approved';
     activeTags = new Set(tags.slice(0, 4));
     document.getElementById('folder-list').querySelectorAll('.sidebar-item').forEach(i => {
       i.classList.toggle('active', i.dataset.folder === '');
     });
     document.getElementById('status-list').querySelectorAll('.sidebar-item').forEach(i => {
-      i.classList.toggle('active', i.dataset.status === '');
+      i.classList.toggle('active', i.dataset.status === 'approved');
     });
     renderTagStrip(allTags);
     if (!inBrowseMode) enterBrowse(label);
@@ -1166,40 +1270,18 @@
     window.open('/stock-search?' + params.toString(), '_blank');
   });
 
-  const deleteConfirmEl = document.getElementById('detail-delete-confirm');
-  document.getElementById('btn-delete').addEventListener('click', () => {
-    deleteConfirmEl.style.display = '';
-  });
-  document.getElementById('btn-delete-cancel').addEventListener('click', () => {
-    deleteConfirmEl.style.display = 'none';
-  });
-  document.getElementById('btn-delete-confirm').addEventListener('click', async () => {
+  document.getElementById('btn-manager-task')?.addEventListener('click', () => {
     if (!currentImage) return;
-    const btn = document.getElementById('btn-delete-confirm');
-    btn.disabled = true;
-    btn.textContent = 'Deleting…';
-    try {
-      const resp = await fetch('/api/image/delete', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ record_id: currentImage.id, delete_files: true }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Delete failed');
-      closeDetail();
-      location.reload();
-    } catch (err) {
-      btn.disabled = false;
-      btn.textContent = 'Yes, delete';
-      document.querySelector('#detail-delete-confirm span').textContent = 'Error: ' + (err.message || 'Delete failed');
-    }
+    const task = { schema_version: 1, type: 'image-library-task', action: 'review', records: [{
+      id: currentImage.id, location: currentImage.location, expected_status: currentImage.status,
+      expected_version: currentImage.version || null,
+    }], created_at: new Date().toISOString() };
+    const url = URL.createObjectURL(new Blob([JSON.stringify(task, null, 2)], { type: 'application/json' }));
+    const link = document.createElement('a'); link.href = url; link.download = 'image-library-task.json';
+    document.body.appendChild(link); link.click(); link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    document.getElementById('manager-task-status').textContent = 'Task saved locally. Open it in Manager. No image was changed.';
   });
-
-  const _origCloseDetail = closeDetail;
-  closeDetail = function () {
-    deleteConfirmEl.style.display = 'none';
-    _origCloseDetail();
-  };
 })();
 
 // ── Welcome modal ──────────────────────────────────────────────────────────
@@ -1210,14 +1292,25 @@
   const helpBtn  = document.getElementById('help-btn');
   const KEY = 'proxima_welcome_dismissed';
 
-  if (!localStorage.getItem(KEY)) overlay.style.display = 'flex';
+  let previousFocus = document.activeElement;
+  function openWelcome() { previousFocus = document.activeElement; overlay.style.display = 'flex'; gotItBtn.focus(); }
+  function closeWelcome() { overlay.style.display = 'none'; previousFocus?.focus(); }
+  if (!localStorage.getItem(KEY)) openWelcome();
+  overlay.addEventListener('keydown', e => {
+    if (e.key === 'Escape') closeWelcome();
+    if (e.key === 'Tab') {
+      const controls = [...overlay.querySelectorAll('button,input,a[href]')]; const first = controls[0], last = controls[controls.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last?.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus(); }
+    }
+  });
 
   gotItBtn.addEventListener('click', () => {
     if (dontShow.checked) localStorage.setItem(KEY, '1');
-    overlay.style.display = 'none';
+    closeWelcome();
   });
-  overlay.addEventListener('click', e => { if (e.target === overlay) overlay.style.display = 'none'; });
-  helpBtn.addEventListener('click', () => { dontShow.checked = false; overlay.style.display = 'flex'; });
+  overlay.addEventListener('click', e => { if (e.target === overlay) closeWelcome(); });
+  helpBtn.addEventListener('click', () => { dontShow.checked = false; openWelcome(); });
 })();
 </script>
 </body>

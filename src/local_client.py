@@ -6,6 +6,7 @@ import uuid
 from pathlib import Path
 from typing import Dict, List, Optional
 from src.read_cache import catalog_cache
+from src.catalog_contract import record_version
 
 
 _DEFAULT_PATH = Path(__file__).parent.parent / "test_data" / "local_table.json"
@@ -47,6 +48,21 @@ class LocalClient:
                     return True
         return False
 
+    def patch_fields_if_status(self, record_id: str, fields: Dict, expected_status: str, expected_version=None) -> bool:
+        """Reject a stale review without racing another local reviewer."""
+        with _LOCK:
+            records = self._load()
+            for record in records:
+                if record['id'] == record_id:
+                    if record['fields'].get('Status', '') != expected_status:
+                        return False
+                    if expected_version is not None and record_version(record['fields']) != expected_version:
+                        return False
+                    record['fields'].update(fields)
+                    self._save(records)
+                    return True
+        return False
+
     # ------------------------------------------------------------------
     # Public interface (matches SharePointListClient)
     # ------------------------------------------------------------------
@@ -56,6 +72,10 @@ class LocalClient:
 
     def get_all_records(self) -> List[Dict]:
         return self._load()
+
+    def get_record(self, record_id: str):
+        with _LOCK:
+            return next((record for record in self._load() if record['id'] == record_id), None)
 
     def get_all_record_ids(self) -> List[str]:
         return [r["id"] for r in self._load()]

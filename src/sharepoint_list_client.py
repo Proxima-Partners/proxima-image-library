@@ -82,6 +82,20 @@ class SharePointListClient(SharePointClient):
             url = data.get("@odata.nextLink")
         return records
 
+    def get_record(self, record_id: str):
+        """Read the current item directly, without catalog or sidecar caches."""
+        from urllib.parse import quote
+        if not isinstance(record_id, str) or not record_id or len(record_id) > 128 or record_id in {'.', '..'}:
+            raise ValueError('A catalog item ID is required')
+        response = self._reads.get(
+            f"{self._list_url}/items/{quote(record_id, safe='')}?expand=fields",
+            headers=self._headers(), timeout=15,
+        )
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        return self._to_app_record(response.json())
+
     def get_all_record_ids(self) -> List[str]:
         url = f"{self._list_url}/items?$select=id&$top=999"
         ids: List[str] = []
@@ -180,15 +194,39 @@ class SharePointListClient(SharePointClient):
         try:
             resp = requests.patch(
                 f"{self._list_url}/items/{record_id}/fields",
-                headers=self._headers(),
-                json=sp_fields,
-                timeout=15,
+                headers=self._headers(), json=sp_fields, timeout=15,
             )
             resp.raise_for_status()
             return True
-        except requests.exceptions.RequestException as e:
-            print(f"Error patching SharePoint list item {record_id}: {e}")
+        except requests.exceptions.RequestException:
             return False
+
+    @writable
+    def patch_fields_if_status(self, record_id: str, fields: dict, expected_status: str, expected_version=None) -> bool:
+        """Use a fresh item ETag so another writer cannot be overwritten."""
+        response = requests.get(
+            f"{self._list_url}/items/{record_id}?expand=fields",
+            headers=self._headers(), timeout=15,
+        )
+        response.raise_for_status()
+        item = response.json()
+        if item.get('fields', {}).get('Status', '') != expected_status:
+            return False
+        from src.catalog_contract import record_version
+        if expected_version is not None and record_version(self._to_app_record(item)['fields']) != expected_version:
+            return False
+        etag = item.get('eTag') or item.get('@odata.etag')
+        if not etag:
+            return False
+        patch = {self._TO_SP[k]: v for k, v in fields.items() if k in self._TO_SP}
+        response = requests.patch(
+            f"{self._list_url}/items/{record_id}/fields",
+            headers={**self._headers(), 'If-Match': etag}, json=patch, timeout=15,
+        )
+        if response.status_code == 412:
+            return False
+        response.raise_for_status()
+        return True
 
     @writable
     def bulk_patch_fields(self, patches: List[tuple[str, Dict]], max_workers: int = 4) -> Dict:

@@ -54,6 +54,7 @@ CMD []
 FROM runtime-base AS test
 COPY --from=test-dependencies /opt/venv /opt/venv
 COPY tests/ ./tests/
+COPY manager/ ./manager/
 USER 0
 RUN ["python", "-c", "import os; os.mkdir('/app/test_data'); os.chown('/app/test_data', 65532, 65532)"]
 USER 65532:65532
@@ -65,8 +66,10 @@ RUN --network=none ["python", "-m", "pytest", "tests", "-q", "-p", "no:cacheprov
 FROM runtime-base AS runtime
 ARG COMMIT_SHA
 ARG BUILD_ID
+ARG SOURCE_SHA256
 LABEL org.opencontainers.image.title="Proxima Image Library" \
       org.opencontainers.image.source="https://github.com/Proxima-Partners/proxima-image-library" \
       org.opencontainers.image.revision=$COMMIT_SHA \
-      org.opencontainers.image.version=$BUILD_ID
+      org.opencontainers.image.version=$BUILD_ID \
+      org.proxima.source.sha256=$SOURCE_SHA256
 COPY --from=identified /app/build_info.json /app/build_info.json

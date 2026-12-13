@@ -145,6 +145,9 @@
     .toast.archived { background: #6b7280; }
     .toast-icon { font-size: 15px; flex-shrink: 0; }
     .toast-msg { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+    button:disabled { opacity: .6; cursor: wait; }
+    #review-status { padding: 8px; font: inherit; }
   </style>
 </head>
 <body>
@@ -169,16 +172,22 @@
   <div id="page-header">
     <h2>Review Queue</h2>
     <span id="pending-label"></span>
-    <button id="approve-all-btn" class="btn-approve-all hidden">Approve all</button>
+    <label for="review-status">Show
+      <select id="review-status">
+        <option value="pending-review">Pending review</option>
+        <option value="approved">Approved</option>
+        <option value="rejected">Rejected</option>
+        <option value="archived">Archived</option>
+      </select></label>
   </div>
-  <div id="queue-status"><span class="spinner"></span>Loading…</div>
+  <div id="queue-status" role="status"><span class="spinner"></span>Loading…</div>
   <div id="review-grid"></div>
   <div id="back-bar" class="hidden" style="margin-top:32px;text-align:center;">
     <a href="/" class="btn-back-library">← Back to Library</a>
   </div>
 </div>
 
-<div id="toast-container"></div>
+<div id="toast-container" role="status" aria-live="polite"></div>
 
 <script>
 (function () {
@@ -188,7 +197,7 @@
 
   function showToast(status, filename) {
     const icons = { approved: '✓', rejected: '✗', archived: '○' };
-    const labels = { approved: 'Approved', rejected: 'Rejected', archived: 'Archived' };
+    const labels = { approved: 'Approved', rejected: 'Rejected', archived: 'Archived', 'pending-review': 'Returned to pending review' };
     const t = document.createElement('div');
     t.className = `toast ${status}`;
     t.innerHTML = `<span class="toast-icon">${icons[status] || '•'}</span><span class="toast-msg">${labels[status] || status} — ${esc(filename)}</span>`;
@@ -201,27 +210,42 @@
   }
 
   let items = [];
+  let queueRequest = 0;
+  const saving = new Set();
 
-  fetch('/api/images?status=pending-review')
-    .then(r => r.json())
+  function loadQueue() {
+  const request = ++queueRequest;
+  const selectedStatus = document.getElementById('review-status').value;
+  document.getElementById('queue-status').style.display = '';
+  document.getElementById('queue-status').textContent = 'Loading review queue…';
+  fetch('/api/images?status=' + encodeURIComponent(selectedStatus))
+    .then(r => { if (!r.ok) throw new Error(); return r.json(); })
     .then(data => {
+      if (request !== queueRequest) return;
       items = data.images || [];
       document.getElementById('queue-status').style.display = 'none';
       const label = document.getElementById('pending-label');
       label.textContent = items.length === 0
-        ? 'Nothing to review'
-        : `${items.length} image${items.length === 1 ? '' : 's'} pending`;
+        ? 'No images'
+        : `${items.length} image${items.length === 1 ? '' : 's'}`;
 
+      document.getElementById('review-grid').innerHTML = '';
       if (!items.length) {
         document.getElementById('queue-status').style.display = '';
-        document.getElementById('queue-status').textContent = 'No images pending review.';
+        document.getElementById('queue-status').textContent = 'No images with this status.';
         return;
       }
       renderGrid();
     })
     .catch(() => {
-      document.getElementById('queue-status').textContent = 'Could not load review queue.';
+      if (request !== queueRequest) return;
+      const el = document.getElementById('queue-status'); el.style.display = '';
+      el.innerHTML = 'Could not load review queue. <button id="review-retry" type="button">Retry</button>';
+      document.getElementById('review-retry').addEventListener('click', loadQueue);
     });
+  }
+  document.getElementById('review-status').addEventListener('change', loadQueue);
+  loadQueue();
 
   function renderGrid() {
     const grid = document.getElementById('review-grid');
@@ -236,55 +260,59 @@
           <div class="review-body">
             <div class="review-filename">${esc(img.filename)}</div>
             <div>
-              <div class="alt-label">Alt Text</div>
+              <label class="alt-label" for="alt-${i}">Alt Text</label>
               <textarea class="alt-textarea" id="alt-${i}" rows="3">${esc(img.alt_text)}</textarea>
             </div>
             ${tags.length ? `<div class="tags-row">${tags.map(t => `<span class="tag-chip">${esc(t)}</span>`).join('')}</div>` : ''}
           </div>
-          <div class="saving-indicator" id="saving-${i}"></div>
+          <div class="saving-indicator" id="saving-${i}" role="status"></div>
           <div class="review-actions">
             <button class="btn-approve" data-action="approved">Approve</button>
             <button class="btn-reject"  data-action="rejected">Reject</button>
             <button class="btn-archive" data-action="archived">Archive</button>
+            ${img.status !== 'pending-review' ? '<button class="btn-archive" data-action="pending-review">Return to pending</button>' : ''}
           </div>
         </div>`;
     }).join('');
 
-    // Event delegation — one listener on the grid
-    grid.addEventListener('click', e => {
-      const btn = e.target.closest('[data-action]');
-      if (!btn) return;
-      const card = btn.closest('[data-idx]');
-      if (!card) return;
-      doAction(+card.dataset.idx, btn.dataset.action);
-    });
-
-    document.getElementById('approve-all-btn').classList.remove('hidden');
   }
+  document.getElementById('review-grid').addEventListener('click', e => {
+    const btn = e.target.closest('[data-action]');
+    if (!btn) return;
+    const card = btn.closest('[data-idx]');
+    if (card) doAction(+card.dataset.idx, btn.dataset.action);
+  });
 
   async function doAction(idx, status) {
     const card = document.getElementById(`card-${idx}`);
-    if (card.classList.contains('done')) return;
+    if (card.classList.contains('done') || saving.has(idx)) return;
+    saving.add(idx);
+    document.getElementById('review-status').disabled = true;
+    card.querySelectorAll('button,textarea').forEach(el => { el.disabled = true; });
     const img = items[idx];
     const altText = document.getElementById(`alt-${idx}`)?.value ?? img.alt_text;
     const savingEl = document.getElementById(`saving-${idx}`);
+    savingEl.classList.remove('error');
     savingEl.textContent = 'Saving…';
 
     try {
       const resp = await fetch('/api/image-status', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: img.id, status, alt_text: altText }),
+        body: JSON.stringify({ id: img.id, status, alt_text: altText, expected_status: img.status, expected_version: img.version }),
       });
-      if (!resp.ok) throw new Error(await resp.text());
-      savingEl.textContent = status === 'approved' ? '✓ Approved' : status === 'rejected' ? '✗ Rejected' : '○ Archived';
+      if (!resp.ok) throw new Error(resp.status === 409 ? 'This image changed in another session. Your text is preserved. Reload the queue to review the current record.' : 'The save outcome could not be confirmed. Check this image before trying again.');
+      savingEl.textContent = status === 'approved' ? '✓ Approved' : status === 'rejected' ? '✗ Rejected' : status === 'archived' ? '○ Archived' : 'Returned to pending review';
       card.classList.add('done');
       showToast(status, img.filename);
       updateCount();
     } catch (e) {
-      savingEl.textContent = 'Error — try again';
+      savingEl.textContent = e.message;
       savingEl.classList.add('error');
-      console.error(e);
+    } finally {
+      saving.delete(idx);
+      document.getElementById('review-status').disabled = saving.size > 0;
+      card.querySelectorAll('button,textarea').forEach(el => { el.disabled = false; });
     }
   }
 
@@ -293,21 +321,10 @@
     const label = document.getElementById('pending-label');
     label.textContent = remaining === 0 ? 'All done!' : `${remaining} image${remaining === 1 ? '' : 's'} remaining`;
     if (remaining === 0) {
-      document.getElementById('approve-all-btn').classList.add('hidden');
       document.getElementById('back-bar').classList.remove('hidden');
     }
   }
 
-  document.getElementById('approve-all-btn').addEventListener('click', async () => {
-    const pending = [...document.querySelectorAll('.review-card:not(.done)')];
-    if (!pending.length) return;
-    const btn = document.getElementById('approve-all-btn');
-    btn.disabled = true;
-    btn.textContent = 'Approving…';
-    await Promise.all(pending.map(card => doAction(+card.dataset.idx, 'approved')));
-    btn.disabled = false;
-    btn.textContent = 'Approve all';
-  });
 })();
 </script>
 </body>

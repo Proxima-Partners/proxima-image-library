@@ -46,6 +46,11 @@ class Config:
 
     # Storage mode — "local" uses IMAGE_FOLDER; "sharepoint" uses Microsoft Graph API
     STORAGE_MODE = os.getenv("STORAGE_MODE", "local").lower()
+    # Compatibility is a reviewed migration choice, never an implicit permission.
+    ALLOW_LEGACY_UNVERIFIED_DELIVERY = os.getenv(
+        'ALLOW_LEGACY_UNVERIFIED_DELIVERY', 'false').strip().lower() in {'true', '1', 'yes'}
+    RIGHTS_INDEX_PATH = os.getenv('RIGHTS_INDEX_PATH', '')
+    RIGHTS_INDEX_GENERATION = os.getenv('RIGHTS_INDEX_GENERATION', '')
 
     # Flask session
     FLASK_SECRET_KEY = os.getenv("FLASK_SECRET_KEY", "dev-secret-change-in-prod")

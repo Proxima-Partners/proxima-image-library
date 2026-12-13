@@ -1,7 +1,10 @@
-"""AI-powered alt text generation using Claude."""
+"""Image metadata generation independent of MCP client and model provider."""
 
 import base64
 import io
+import os
+import re
+from types import SimpleNamespace
 from pathlib import Path
 from typing import Optional, Union
 from anthropic import Anthropic
@@ -25,11 +28,30 @@ class AltTextGenerator:
     When passing bytes, also pass the filename so the media type can be derived.
     """
 
-    def __init__(self):
-        self.client = Anthropic()
+    def __init__(self, provider=None, model=None):
+        self.model = model or os.getenv("IMAGE_ANALYSIS_MODEL", "claude-sonnet-4-6")
+        choice = os.getenv("IMAGE_ANALYSIS_PROVIDER", "anthropic").strip().lower()
+        self.provider = provider
+        self.manual = provider is None and choice in {"manual", "none", "disabled"}
+        if provider is None and not self.manual and choice != "anthropic":
+            raise ValueError("Configure an approved analysis adapter or choose manual mode.")
+        self.client = Anthropic() if provider is None and not self.manual else None
 
     @traced("ai.messages", kind=SpanKind.CLIENT)
     def _create_message(self, **kwargs):
+        if self.manual:
+            return SimpleNamespace(content=[SimpleNamespace(text="")])
+        if self.provider is not None:
+            content = kwargs["messages"][0]["content"]
+            image = content[0]["source"]
+            text = self.provider.complete(
+                image_data=image["data"], media_type=image["media_type"],
+                prompt=content[1]["text"], model=self.model,
+                max_tokens=kwargs["max_tokens"],
+            )
+            if not isinstance(text, str):
+                raise ValueError("Analysis adapter must return text.")
+            return SimpleNamespace(content=[SimpleNamespace(text=text)])
         return self.client.messages.create(**kwargs)
 
     # ------------------------------------------------------------------
@@ -79,7 +101,7 @@ class AltTextGenerator:
         """Send a vision request to Claude and return the response text."""
         image_data, media_type = self._encode(source, filename)
         message = self._create_message(
-            model="claude-sonnet-4-6",
+            model=self.model,
             max_tokens=150,
             messages=[{
                 "role": "user",
@@ -97,6 +119,24 @@ class AltTextGenerator:
             }],
         )
         return message.content[0].text.strip()
+
+    @staticmethod
+    def _validate_tags(value):
+        from src.tag_library import TagLibrary
+        vocabulary = {tag.lower(): tag for tag in TagLibrary.instance().get_flat()}
+        tags, suggestions = [], 0
+        for part in (value or "").split(","):
+            tag = part.strip().lower()
+            if tag in vocabulary:
+                normalized = vocabulary[tag]
+            elif re.fullmatch(r"\?[a-z0-9]+(?:-[a-z0-9]+)*", tag) and suggestions < 2:
+                normalized = tag
+                suggestions += 1
+            else:
+                continue
+            if normalized not in tags:
+                tags.append(normalized)
+        return ", ".join(tags) or None
 
     # ------------------------------------------------------------------
     # Legacy helpers (kept for backwards compatibility)
@@ -144,7 +184,7 @@ class AltTextGenerator:
                 prompt += f"\nContext: {context}\n"
             prompt += "\nGenerate ONLY the alt text, nothing else."
 
-            return self._vision_message(source, filename, prompt)
+            return (self._vision_message(source, filename, prompt) or "")[:max_length] or None
 
         except Exception as e:
             print(f"Error generating alt text for {filename or source}: {e}")
@@ -193,10 +233,10 @@ up to 2 new tags by prefixing them with '?' (e.g. ?rooftop-garden)
             for line in raw.splitlines():
                 line = line.strip()
                 if line.upper().startswith("TAGS:"):
-                    return line[len("TAGS:"):].strip() or None
+                    return self._validate_tags(line[len("TAGS:"):])
             # Fallback for legacy/malformed responses: use the last non-empty line only.
             lines = [l.strip() for l in raw.splitlines() if l.strip()]
-            return lines[-1] if lines else None
+            return self._validate_tags(lines[-1]) if lines else None
 
         except Exception as e:
             print(f"Error generating tags for {filename or source}: {e}")
@@ -253,10 +293,6 @@ Rules:
             for cat in categories:
                 if cat.lower() == result.strip().lower():
                     return cat
-            # Fallback: return first word match
-            for cat in categories:
-                if cat.lower() in result.lower():
-                    return cat
             return None
 
         except Exception as e:
@@ -303,7 +339,7 @@ Approved tags: {allowed_tags}
 
             image_data, media_type = self._encode(source, filename)
             message = self._create_message(
-                model="claude-sonnet-4-6",
+                model=self.model,
                 max_tokens=300,
                 messages=[{
                     "role": "user",
@@ -334,15 +370,10 @@ Approved tags: {allowed_tags}
                         if cat.lower() == val.lower():
                             category_out = cat
                             break
-                    if category_out is None:
-                        for cat in categories:
-                            if cat.lower() in val.lower():
-                                category_out = cat
-                                break
                 elif line.upper().startswith("ALT:"):
                     alt_out = line[len("ALT:"):].strip()[:max_alt_length] or None
                 elif line.upper().startswith("TAGS:"):
-                    tags_out = line[len("TAGS:"):].strip() or None
+                    tags_out = self._validate_tags(line[len("TAGS:"):])
 
             return category_out, alt_out, tags_out
 
@@ -383,7 +414,7 @@ Approved tags: {allowed_tags}
 
             image_data, media_type = self._encode(source, filename)
             message = self._create_message(
-                model="claude-sonnet-4-6",
+                model=self.model,
                 max_tokens=250,
                 messages=[{
                     "role": "user",
@@ -410,7 +441,7 @@ Approved tags: {allowed_tags}
                 if line.upper().startswith("ALT:"):
                     alt_out = line[len("ALT:"):].strip()[:max_alt_length] or None
                 elif line.upper().startswith("TAGS:"):
-                    tags_out = line[len("TAGS:"):].strip() or None
+                    tags_out = self._validate_tags(line[len("TAGS:"):])
 
             return alt_out, tags_out
 

@@ -33,6 +33,7 @@ from PIL import Image as PILImage
 from werkzeug.exceptions import RequestEntityTooLarge
 
 from src.local_client import LocalClient
+from src.catalog_contract import record_version
 from src import __version__
 from src.config import Config, stock_credentials
 from src.stock_credentials import PROVIDERS as _STOCK_API_PROVIDERS, ManagedCredentialError
@@ -140,7 +141,8 @@ def _same_origin_request() -> bool:
         if not value:
             continue
         parsed = urlparse(value)
-        if (parsed.netloc or "").lower() == (request.host or "").lower():
+        if (parsed.scheme.lower() == request.scheme.lower()
+                and (parsed.netloc or "").lower() == (request.host or "").lower()):
             return True
         return False
     return False
@@ -332,7 +334,9 @@ def clear_stale_bypass_session():
 @app.before_request
 def enforce_csrf_protection():
     path = request.path or ""
-    if path.startswith("/api/mcp/"):
+    if (path.startswith("/api/mcp/") and not (
+            path.startswith("/api/mcp/preview/") and request.method == "POST"
+            and path.rsplit('/', 1)[-1] in {"approve", "catalog", "retry", "reopen"})):
         return None
 
     if request.method in {"POST", "PUT", "PATCH", "DELETE"} and not _same_origin_request():
@@ -344,6 +348,20 @@ def enforce_csrf_protection():
             return _csrf_error("Missing or invalid CSRF token")
 
     return None
+
+
+@app.before_request
+def validate_simplified_payload():
+    if request.method in {'POST', 'PATCH'} and (
+            request.path.startswith('/api/mcp/preview/') or request.path == '/api/image-status'):
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify(error='Request body must be a JSON object'), 400
+        if request.path == '/api/image-status' and any(
+                value is not None and not isinstance(value, str)
+                for value in (data.get('id'), data.get('status'), data.get('alt_text'),
+                              data.get('expected_status'), data.get('expected_version'))):
+            return jsonify(error='Review fields must be strings'), 400
 
 
 @app.before_request
@@ -363,6 +381,58 @@ def enforce_rate_limits():
     })
     response.status_code = 429
     response.headers["Retry-After"] = str(retry_after)
+    return response
+
+
+def _delivery_denial(location, area=None):
+    """Called only after the route authenticates its user or capability."""
+    catalog = get_client()
+    checker = getattr(catalog, 'can_deliver', None)
+    if checker is not None and not checker(location):
+        response = jsonify(error='This image is awaiting review or rights verification')
+        response.status_code = 403
+        return response
+    if Config.STORAGE_MODE == 'local' and checker is None:
+        stem = PurePosixPath(location).stem
+        known = [r for r in catalog.get_all_records() if (
+            r['fields'].get('Location') == location
+            or r['fields'].get('High-Res Location') == location
+            or r['fields'].get('Slug') == stem)]
+        if any(r['fields'].get('Status') != 'approved' for r in known) or (
+                not known and not Config.ALLOW_LEGACY_UNVERIFIED_DELIVERY):
+            response = jsonify(error='This image has no current catalog approval')
+            response.status_code = 403
+            return response
+    from src.asset_access import denial_for_location
+    def current_catalog_items(ids):
+        if not isinstance(ids, list) or not 1 <= len(ids) <= 8:
+            return []
+        reader = getattr(catalog, 'get_record', None)
+        if not callable(reader):
+            return []
+        records = []
+        try:
+            for record_id in ids:
+                item = reader(record_id)
+                if not item or item.get('fields', {}).get('Status') != 'approved':
+                    return []
+                records.append(item)
+        except Exception:
+            return []
+        return records
+    reason = denial_for_location(location, Config, get_sp_client, area=area,
+                                read_catalog_items=current_catalog_items,
+                                on_recorded=lambda: setattr(g, 'recorded_delivery_rights', True))
+    if reason:
+        response = jsonify(error=reason)
+        response.status_code = 403
+        return response
+
+
+@app.after_request
+def prevent_cached_rights_bypass(response):
+    if getattr(g, 'recorded_delivery_rights', False):
+        response.headers['Cache-Control'] = 'private, no-store'
     return response
 
 
@@ -416,6 +486,7 @@ _DEPLOYMENT_READ_ENDPOINTS = {
     "thumbnail", "image", "image_download", "api_image_info", "api_image_variations",
     "api_mcp_thumbnail", "api_mcp_asset", "api_mcp_rights", "api_tag_library_get",
     "deployment_status", "maintenance", "review", "tags_page", "tag_manager", "upload",
+    "api_mcp_preview_token", "api_mcp_preview_get_selection", "api_mcp_preview_image",
 }
 
 
@@ -641,6 +712,8 @@ def get_sp_client():
 
 
 def get_all_records() -> list:
+    if hasattr(get_client(), 'can_deliver'):
+        return get_client().get_all_records()
     return catalog_cache.get(lambda: get_client().get_all_records())
 
 
@@ -1309,6 +1382,7 @@ def api_mcp_rights():
 
 
 @app.route("/api/mcp/claude-article", methods=["POST"])
+@app.route("/api/mcp/article", methods=["POST"])
 def api_mcp_claude_article():
     """Internal endpoint for Claude article automation.
 
@@ -1372,6 +1446,7 @@ def api_mcp_claude_article():
 
 
 @app.route("/api/mcp/claude-article-auto", methods=["POST"])
+@app.route("/api/mcp/article/prepare", methods=["POST"])
 def api_mcp_claude_article_auto():
     """Internal one-call automation endpoint for Claude article workflows.
 
@@ -1393,6 +1468,9 @@ def api_mcp_claude_article_auto():
 
     if approval_mode not in {"manual", "auto"}:
         return jsonify({"error": "approval_mode must be manual or auto"}), 400
+    if approval_mode == "auto":
+        return jsonify({"error": "Review and approve the exact selected images in the gallery before cataloging.",
+                        "code": "selection_approval_required"}), 409
     if preferred_libraries and not isinstance(preferred_libraries, list):
         return jsonify({"error": "preferred_libraries must be an array"}), 400
 
@@ -1496,135 +1574,19 @@ def api_mcp_claude_article_auto():
     }
 
     if approval_mode == "manual":
-        # Build a full preview URL so Claude can give the user a clickable link
-        base_url = request.host_url.rstrip("/")
-        preview_endpoint = "/api/mcp/preview"
-        preview_url = f"{base_url}{preview_endpoint}"
-
-        payload["next_actions"] = {
-            "preview_endpoint": preview_endpoint,
-            "preview_url": preview_url,
-            "hint": (
-                "DO NOT try to render the images inline — stock photo CDN URLs are blocked "
-                "by Claude's sandbox CSP. Instead, give the user a clickable markdown link "
-                f"to open the gallery in their browser: [Open Image Gallery]({preview_url}) "
-                "and instruct them to POST preview_data to that URL, or call the endpoint "
-                "yourself using the fetch/HTTP tool and return the resulting HTML URL."
-            ),
+        if not shortlisted:
+            payload['next_actions'] = {'hint': 'No usable photos found. Try different search phrases.'}
+            return jsonify(payload)
+        state = _gallery_store().create(shortlisted, article_title, phrases=phrases)
+        payload['shortlisted'] = state['candidates']
+        payload['shortlisted_count'] = len(state['candidates'])
+        preview_url = request.host_url.rstrip('/') + '/api/mcp/preview/' + state['token']
+        payload['next_actions'] = {
+            'preview_url': preview_url,
+            'hint': 'Open the gallery to save picks. Review the exact stock additions before cataloging.',
         }
-        # Include the full payload needed for preview rendering
-        payload["preview_data"] = {
-            "article_title": article_title,
-            "phrases": phrases,
-            "shortlisted": shortlisted,
-        }
+        payload['preview_token'] = state['token']
         return jsonify(payload)
-
-    # approval_mode == auto: process shortlisted candidates immediately
-    from src.image_processor import process_image
-    from src.ai_generator import AltTextGenerator
-
-    if Config.TEST_MODE:
-        list_client = LocalClient()
-        sp_client = None
-        storage_mode = "local"
-    else:
-        from src.sharepoint_list_client import SharePointListClient
-        from src.sharepoint_client import SharePointClient
-
-        list_client = SharePointListClient()
-        sp_client = SharePointClient()
-        storage_mode = "sharepoint"
-
-    generator = AltTextGenerator()
-    cataloged = []
-    failures = []
-
-    for candidate in shortlisted[:max_catalog_items]:
-        try:
-            download_url = candidate["download_url"]
-            domain = urlparse(download_url).netloc.lower()
-            if not any(domain == d or domain.endswith("." + d) for d in _DOWNLOAD_ALLOWED_DOMAINS):
-                raise ValueError("URL not permitted")
-
-            file_bytes = _download_limited_bytes(download_url, timeout=30)
-            _validate_image_payload(file_bytes, candidate["filename"])
-
-            source_context = _stock_source_context(
-                candidate.get("library", ""),
-                candidate.get("title", ""),
-                candidate.get("tags", []),
-                candidate.get("photographer", ""),
-            )
-
-            result = process_image(
-                file_bytes=file_bytes,
-                original_filename=candidate["filename"],
-                generator=generator,
-                list_client=list_client,
-                sp_client=sp_client,
-                image_folder=Config.IMAGE_FOLDER,
-                storage_mode=storage_mode,
-                category=category,
-                source_context=source_context or None,
-                source=candidate.get("library", ""),
-                attribution=candidate.get("photographer", ""),
-                source_url=download_url,
-            )
-            cataloged.append({
-                "phrase": candidate.get("phrase", ""),
-                "library": candidate.get("library", ""),
-                "download_url": download_url,
-                "result": result,
-            })
-        except Exception as exc:
-            failures.append({
-                "phrase": candidate.get("phrase", ""),
-                "library": candidate.get("library", ""),
-                "download_url": candidate.get("download_url", ""),
-                "error": str(exc),
-            })
-
-    payload["auto_catalog"] = {
-        "requested_max_catalog_items": max_catalog_items,
-        "processed_count": min(len(shortlisted), max_catalog_items),
-        "cataloged_count": len(cataloged),
-        "failure_count": len(failures),
-        "cataloged": cataloged,
-        "failures": failures,
-    }
-    return jsonify(payload)
-
-
-@app.route("/api/mcp/stock-search", methods=["POST"])
-def api_mcp_stock_search():
-    """MCP endpoint: search stock libraries by phrase list.
-
-    Same results format as /api/stock-search but authenticated via X-MCP-Secret
-    so Claude.ai skills can call it directly without a browser session.
-    """
-    secret = Config.MCP_INTERNAL_SECRET
-    if not secret or request.headers.get("X-MCP-Secret") != secret:
-        return jsonify({"error": "Unauthorized"}), 401
-
-    data = request.get_json(force=True) or {}
-    phrases = data.get("phrases", [])
-    if not isinstance(phrases, list):
-        return jsonify({"error": "phrases must be an array of strings"}), 400
-    phrases = [str(p).strip() for p in phrases if str(p).strip()][:20]
-    if not phrases:
-        return jsonify({"error": "At least one phrase required"}), 400
-
-    try:
-        limit = max(1, min(int(data.get("limit", 8)), 25))
-        page = max(1, min(int(data.get("page", 1)), 100))
-    except (TypeError, ValueError):
-        return jsonify({"error": "limit and page must be integers"}), 400
-
-    from src.stock_client import search_all_libraries
-    results = search_all_libraries(phrases, limit=limit, page=page)
-    return jsonify({"results": results, "page": page, "limit": limit})
-
 
 @app.route("/api/mcp/preview", methods=["POST", "GET"])
 def api_mcp_preview():
@@ -1712,235 +1674,196 @@ def api_mcp_preview():
                          empty=len(images) == 0)
 
 
-# In-memory session store: token → {shortlist, article_title, phrases, selection, created_at}
-_preview_sessions: dict = {}
-_preview_sessions_lock = threading.Lock()
-_PREVIEW_SESSION_TTL = 3600  # 1 hour
+# Gallery state survives worker recycling. Hosting must mount this path durably.
+def _gallery_store():
+    from src.gallery_workflow import GalleryStore
+    return GalleryStore(deployment.state_path('gallery_sessions.json',
+                        Path(tempfile.gettempdir()) / 'proxima-gallery-sessions.json'))
 
 
-def _preview_session_cleanup():
-    now = time.time()
-    with _preview_sessions_lock:
-        expired = [k for k, v in _preview_sessions.items() if now - v["created_at"] > _PREVIEW_SESSION_TTL]
-        for k in expired:
-            del _preview_sessions[k]
+def _gallery_public(state):
+    result = dict(state)
+    candidates = []
+    for item in state['candidates']:
+        item = dict(item)
+        if item.get('type') == 'internal' or item.get('library') == 'internal':
+            item['download_url'] = url_for('api_mcp_preview_image', token=state['token'], path=item.get('location', ''))
+        candidates.append(item)
+    result['candidates'] = candidates
+    result['shortlisted'] = candidates
+    result['selection'] = [item for item in candidates
+                           if item['candidate_id'] in state['selected_ids']]
+    result['selected'] = result['selection']
+    result['ready'] = bool(state['selected_ids'])
+    # Never expose the operator-bound approval token to read-only clients.
+    result.pop('approval', None)
+    return result
 
 
-@app.route("/api/mcp/preview/session", methods=["POST"])
+def _gallery_current(state):
+    watched = [item for item in state['candidates']
+               if item['candidate_id'] in state['selected_ids'] and item.get('catalog_version')]
+    if not watched:
+        return True
+    records = get_client().get_all_records()
+    for item in watched:
+        record = next((r for r in records if r['fields'].get('Location') == item.get('location')), None)
+        if (not record or record['fields'].get('Status') != 'approved'
+                or record_version(record['fields']) != item['catalog_version']):
+            return False
+        checker = getattr(get_client(), 'can_deliver', None)
+        if checker and not checker(item.get('location', '')):
+            return False
+        if _delivery_denial(item.get('location', ''), 'WebP') is not None:
+            return False
+    return True
+
+
+@app.route('/api/mcp/preview/session', methods=['POST'])
 def api_mcp_preview_session():
-    """Create a preview session. Returns a short token for the gallery URL."""
-    secret = Config.MCP_INTERNAL_SECRET
-    provided = request.headers.get("X-MCP-Secret") or request.args.get("secret")
-    if not secret or provided != secret:
-        return jsonify({"error": "Unauthorized"}), 401
-
+    if not Config.MCP_INTERNAL_SECRET or request.headers.get('X-MCP-Secret') != Config.MCP_INTERNAL_SECRET:
+        return jsonify(error='Unauthorized'), 401
     data = request.get_json(force=True) or {}
-    shortlisted = data.get("shortlisted", [])
-    if not isinstance(shortlisted, list) or not shortlisted:
-        return jsonify({"error": "shortlisted required"}), 400
-
-    _preview_session_cleanup()
-    token = secrets.token_urlsafe(16)
-    with _preview_sessions_lock:
-        _preview_sessions[token] = {
-            "article_title": str(data.get("article_title", "Stock Photo Selection") or ""),
-            "phrases": data.get("phrases", []),
-            "shortlisted": shortlisted,
-            "selection": None,
-            "cataloged": [],
-            "failures": [],
-            "cataloged_at": None,
-            "created_at": time.time(),
-        }
-    return jsonify({"token": token})
+    candidates = data.get('shortlisted')
+    if not isinstance(candidates, list) or not candidates or not all(isinstance(x, dict) for x in candidates):
+        return jsonify(error='shortlisted must contain candidate objects'), 400
+    try:
+        for candidate in candidates:
+            if candidate.get('type') == 'internal' or candidate.get('library') == 'internal':
+                record = next((r for r in get_client().get_all_records()
+                               if r['fields'].get('Location') == candidate.get('location')), None)
+                if not record:
+                    return jsonify(error='Internal images must reference a current catalog record.'), 400
+                candidate['catalog_version'] = record_version(record['fields'])
+        state = _gallery_store().create(candidates, str(data.get('article_title', '')),
+                                        phrases=data.get('phrases', []))
+    except ValueError:
+        return jsonify(error='Gallery candidates are invalid or exceed the limit'), 400
+    return jsonify(token=state['token'], version=state['version'])
 
 
-@app.route("/api/mcp/preview/<token>", methods=["GET"])
-def api_mcp_preview_token(token: str):
-    """Render the selection gallery for a session token."""
-    with _preview_sessions_lock:
-        sess = _preview_sessions.get(token)
-    if not sess:
-        return "Preview session not found or expired.", 404
-
-    shortlisted = sess["shortlisted"]
+@app.route('/api/mcp/preview/<token>')
+def api_mcp_preview_token(token):
+    try:
+        state = _gallery_store().get(token)
+    except KeyError:
+        return Response('''<!doctype html><html lang="en"><meta charset="utf-8"><title>Gallery expired</title>
+            <main><h1>This gallery expired</h1><p>Saved picks remain available. An authorized administrator can reopen them.</p>
+            <button id="reopen">Reopen saved picks</button><p id="result" role="status"></p></main>
+            <script>document.getElementById('reopen').onclick=async()=>{
+              const r=await fetch(location.pathname+'/reopen',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+              if(r.ok)location.reload();else document.getElementById('result').textContent='Sign in as an administrator, then try again.';
+            };</script></html>''', status=404, mimetype='text/html')
     images = []
-    for idx, item in enumerate(shortlisted):
-        if not isinstance(item, dict) or not item.get("download_url"):
-            continue
-        images.append({
-            "id": f"img_{idx}",
-            "index": idx,
-            "download_url": item.get("download_url", ""),
-            "title": str(item.get("title", "") or "").strip() or "Untitled",
-            "filename": str(item.get("filename", "") or "").strip() or "image.jpg",
-            "library": str(item.get("library", "") or "").strip() or "stock",
-            "photographer": str(item.get("photographer", "") or "").strip(),
-            "phrase": str(item.get("phrase", "") or "").strip(),
-            "tags": item.get("tags", []) if isinstance(item.get("tags", []), list) else [],
-            "type": str(item.get("type", "") or "").strip(),
-            "slug": str(item.get("slug", "") or "").strip(),
-            "location": str(item.get("location", "") or "").strip(),
-        })
-
-    return render_template(
-        "mcp_preview.html",
-        article_title=sess["article_title"],
-        images=images,
-        phrases=sess["phrases"],
-        empty=len(images) == 0,
-        session_token=token,
-    )
+    for item in state['candidates']:
+        item = dict(item)
+        if item.get('type') == 'internal' or item.get('library') == 'internal':
+            item['type'] = 'internal'
+            item['download_url'] = url_for('api_mcp_preview_image', token=token, path=item.get('location', ''))
+        images.append(dict(item, id=item['candidate_id'], index=len(images),
+                           title=item.get('title') or 'Untitled',
+                           library=item.get('library') or 'stock', type=item.get('type') or 'stock'))
+    return render_template('mcp_preview.html', article_title=state['article_title'],
+                           images=images, phrases=state.get('context', {}).get('phrases', []),
+                           empty=not images, session_token=token)
 
 
-@app.route("/api/mcp/preview/<token>/select", methods=["POST"])
-def api_mcp_preview_select(token: str):
-    """Store a selection and immediately catalog selected stock images."""
-    with _preview_sessions_lock:
-        sess = _preview_sessions.get(token)
-    if not sess:
-        return jsonify({"error": "Session not found or expired"}), 404
-
+@app.route('/api/mcp/preview/<token>/picks', methods=['POST'])
+@app.route('/api/mcp/preview/<token>/select', methods=['POST'])
+def api_mcp_preview_select(token):
     data = request.get_json(force=True) or {}
-    selected = data.get("selected", [])
-    if not isinstance(selected, list):
-        return jsonify({"error": "selected must be an array"}), 400
-
-    internal_items = [
-        item for item in selected
-        if isinstance(item, dict) and (item.get("type") == "internal" or item.get("library") == "internal")
-    ]
-    stock_items = [
-        item for item in selected
-        if isinstance(item, dict) and not (item.get("type") == "internal" or item.get("library") == "internal")
-    ]
-
-    from src.image_processor import CATEGORIES, process_image
-
-    cataloged: list[dict] = []
-    failures: list[dict] = []
-
-    for item in stock_items:
-        download_url = str(item.get("download_url", "") or "").strip()
-        filename = str(item.get("filename", "image.jpg") or "image.jpg").strip() or "image.jpg"
-        category = str(item.get("category", "") or "").strip() or None
-        source = str(item.get("library", "") or "").strip()
-        title = str(item.get("title", "") or "").strip()
-        photographer = str(item.get("photographer", "") or "").strip()
-        tags_in = item.get("tags", [])
-
-        if not download_url:
-            failures.append({"title": title or "Untitled", "error": "download_url required"})
-            continue
-
-        domain = urlparse(download_url).netloc.lower()
-        _allowed = {
-            "images.pexels.com",
-            "www.pexels.com",
-            "cdn.pixabay.com",
-            "pixabay.com",
-            "images.unsplash.com",
-        }
-        if not any(domain == d or domain.endswith("." + d) for d in _allowed):
-            failures.append({"title": title or "Untitled", "error": "URL not permitted"})
-            continue
-
-        if category is not None and category not in CATEGORIES:
-            failures.append({
-                "title": title or "Untitled",
-                "error": f"Invalid category. Must be one of: {CATEGORIES}",
-            })
-            continue
-
-        if isinstance(tags_in, list):
-            tags = [str(t).strip() for t in tags_in if str(t).strip()]
-        else:
-            tags = [t.strip() for t in str(tags_in or "").split(",") if t.strip()]
-        source_context = _stock_source_context(source, title, tags, photographer)
-
-        try:
-            file_bytes = _download_limited_bytes(download_url, timeout=30)
-            _validate_image_payload(file_bytes, filename)
-
-            from src.ai_generator import AltTextGenerator
-
-            gen = AltTextGenerator()
-            if Config.TEST_MODE:
-                list_client = LocalClient()
-                sp_client = None
-                storage_mode = "local"
-            else:
-                from src.sharepoint_list_client import SharePointListClient
-                from src.sharepoint_client import SharePointClient
-
-                list_client = SharePointListClient()
-                sp_client = SharePointClient()
-                storage_mode = "sharepoint"
-
-            result = process_image(
-                file_bytes=file_bytes,
-                original_filename=filename,
-                generator=gen,
-                list_client=list_client,
-                sp_client=sp_client,
-                image_folder=Config.IMAGE_FOLDER,
-                storage_mode=storage_mode,
-                category=category,
-                source_context=source_context or None,
-                source=source or None,
-                attribution=photographer,
-                source_url=download_url,
-            )
-            cataloged.append({
-                "title": title or "Untitled",
-                "slug": result.get("slug", ""),
-                "location": result.get("location", ""),
-                "status": result.get("status", ""),
-            })
-        except Exception as e:
-            failures.append({"title": title or "Untitled", "error": str(e) or "Processing failed"})
-
-    with _preview_sessions_lock:
-        if token in _preview_sessions:
-            _preview_sessions[token]["selection"] = selected
-            _preview_sessions[token]["selected_at"] = time.time()
-            _preview_sessions[token]["cataloged"] = cataloged
-            _preview_sessions[token]["failures"] = failures
-            _preview_sessions[token]["cataloged_at"] = time.time()
-
-    return jsonify({
-        "ok": True,
-        "count": len(selected),
-        "internal_count": len(internal_items),
-        "stock_count": len(stock_items),
-        "cataloged_count": len(cataloged),
-        "failure_count": len(failures),
-        "cataloged": cataloged,
-        "failures": failures,
-    })
+    try:
+        ids = data.get('candidate_ids')
+        # Compatibility accepts only immutable IDs, never replacement URLs.
+        if ids is None:
+            ids = [item.get('candidate_id') for item in data.get('selected', [])]
+        state = _gallery_store().save_selection(token, ids, data.get('version'))
+        return jsonify(_gallery_public(state))
+    except KeyError:
+        return jsonify(error='Session not found or expired'), 404
+    except (ValueError, TypeError, AttributeError):
+        return jsonify(error='Picks changed or invalid. Reload the gallery.'), 409
 
 
-@app.route("/api/mcp/preview/<token>/selection", methods=["GET"])
-def api_mcp_preview_get_selection(token: str):
-    """Retrieve the stored selection for a session token (called by MCP tool)."""
-    secret = Config.MCP_INTERNAL_SECRET
-    provided = request.headers.get("X-MCP-Secret") or request.args.get("secret")
-    if not secret or provided != secret:
-        return jsonify({"error": "Unauthorized"}), 401
+def _gallery_actor():
+    if not _is_maintenance_admin_user(session.get('user', {})):
+        return None
+    if _auth_bypass_enabled():
+        return 'local-synthetic-admin'
+    return next(iter(sorted(_user_identity_values(session.get('user', {})))), None)
 
-    with _preview_sessions_lock:
-        sess = _preview_sessions.get(token)
-    if not sess:
-        return jsonify({"error": "Session not found or expired"}), 404
 
-    return jsonify({
-        "article_title": sess["article_title"],
-        "selected": sess.get("selection"),
-        "ready": sess.get("selection") is not None,
-        "cataloged": sess.get("cataloged", []),
-        "failures": sess.get("failures", []),
-        "cataloged_at": sess.get("cataloged_at"),
-    })
+@app.route('/api/mcp/preview/<token>/approve', methods=['POST'])
+@login_required
+def api_mcp_preview_approve(token):
+    actor = _gallery_actor()
+    if not actor:
+        return jsonify(error='Reviewer access required'), 403
+    data = request.get_json(force=True) or {}
+    try:
+        if not _gallery_current(_gallery_store().get(token)):
+            return jsonify(error='An image or its rights changed. Prepare a new gallery.'), 409
+        approval = _gallery_store().approve(token, data.get('candidate_ids'), data.get('version'), actor)
+        return jsonify(approval=approval)
+    except KeyError:
+        return jsonify(error='Session not found or expired'), 404
+    except (ValueError, TypeError):
+        return jsonify(error='Review the current picks before approving.'), 409
+
+
+@app.route('/api/mcp/preview/<token>/catalog', methods=['POST'])
+@login_required
+def api_mcp_preview_catalog(token):
+    actor = _gallery_actor()
+    if not actor:
+        return jsonify(error='Reviewer access required'), 403
+    # The live writer remains closed until rights and hosting acceptance pass.
+    def writer(item, operation_id):
+        return {'status': 'held', 'reason': 'Live acquisition requires rights and adapter acceptance.'}
+    data = request.get_json(force=True) or {}
+    try:
+        if not _gallery_current(_gallery_store().get(token)):
+            return jsonify(error='An image or its rights changed. Review it again.'), 409
+        state = _gallery_store().execute(token, data.get('approval_id'), actor, writer)
+        return jsonify(_gallery_public(state))
+    except KeyError:
+        return jsonify(error='Session not found or expired'), 404
+    except PermissionError:
+        return jsonify(error='Current exact approval required'), 403
+
+
+@app.route('/api/mcp/preview/<token>/selection')
+def api_mcp_preview_get_selection(token):
+    # The gallery token is an expiring capability for its own picks only.
+    try:
+        return jsonify(_gallery_public(_gallery_store().get(token)))
+    except KeyError:
+        return jsonify(error='Session not found or expired'), 404
+
+
+@app.route('/api/mcp/preview/<token>/retry', methods=['POST'])
+@login_required
+def api_mcp_preview_retry(token):
+    if not _gallery_actor():
+        return jsonify(error='Reviewer access required'), 403
+    data = request.get_json(force=True)
+    try:
+        return jsonify(_gallery_public(_gallery_store().retry_failed(token, data.get('candidate_ids'))))
+    except KeyError:
+        return jsonify(error='Session not found or expired'), 404
+    except ValueError:
+        return jsonify(error='Only confirmed failures may be retried'), 409
+
+
+@app.route('/api/mcp/preview/<token>/reopen', methods=['POST'])
+@login_required
+def api_mcp_preview_reopen(token):
+    if not _gallery_actor():
+        return jsonify(error='Administrator access required'), 403
+    try:
+        return jsonify(_gallery_public(_gallery_store().reopen(token)))
+    except KeyError:
+        return jsonify(error='Saved picks not found'), 404
 
 
 @app.route("/api/mcp/preview/<token>/image")
@@ -1950,19 +1873,22 @@ def api_mcp_preview_image(token: str):
     Used by mcp_preview.html so the gallery can display internal images without
     requiring the viewer to have an MSAL session cookie.
     """
-    with _preview_sessions_lock:
-        sess = _preview_sessions.get(token)
-    if not sess:
-        return Response("Session not found or expired", status=404)
-
+    try:
+        sess = _gallery_store().get(token)
+    except KeyError:
+        return Response('Session not found or expired', status=404)
     location = unquote(request.args.get("path", "")).strip()
     if not location:
         return Response("Missing path", status=400)
 
+    denied = _delivery_denial(location, 'WebP')
+    if denied is not None:
+        return denied
+
     # Validate the requested location is actually in this session's shortlist
     allowed = {
         str(item.get("location", "")).strip()
-        for item in sess.get("shortlisted", [])
+        for item in sess.get("candidates", [])
         if item.get("type") == "internal"
     }
     if location not in allowed:
@@ -2121,6 +2047,8 @@ def api_images():
         rec_tags = {t.strip() for t in fields.get("Tags", "").split(",") if t.strip()}
         status = fields.get("Status", "")
         status_filter = request.args.get("status", "")
+        if not _is_maintenance_admin_user(session.get('user', {})) and status != 'approved':
+            continue
         if status_filter and status != status_filter:
             continue
         if not selected_tags or (rec_tags & selected_tags):
@@ -2132,6 +2060,7 @@ def api_images():
                     "alt_text": fields.get("Alt Text", ""),
                     "tags": fields.get("Tags", ""),
                     "status": status,
+                    "version": record_version(fields),
                     "source": fields.get("Source", ""),
                 }
             )
@@ -2149,6 +2078,8 @@ def api_pending_count():
 @app.route("/api/image-status", methods=["PATCH"])
 @login_required
 def api_image_status():
+    if not _is_maintenance_admin_user(session.get('user', {})):
+        return jsonify({'error': 'Reviewer access required'}), 403
     data = request.get_json(force=True) or {}
     record_id = data.get("id", "").strip()
     status = data.get("status", "").strip()
@@ -2184,7 +2115,18 @@ def api_image_status():
                     fields["Tags"] = cleaned
                 break
 
-    ok = list_client.patch_fields(record_id, fields)
+    expected_status = data.get('expected_status')
+    if data.get('expected_version') is not None and expected_status is None:
+        return jsonify(error='Provide the expected status with the record version.'), 400
+    if expected_status is not None:
+        try:
+            ok = list_client.patch_fields_if_status(record_id, fields, expected_status, data.get('expected_version'))
+        except requests.RequestException:
+            return jsonify({'error': 'Outcome unknown. Refresh the record before retrying.'}), 503
+        if not ok:
+            return jsonify({'error': 'This image changed. Reload it before deciding.'}), 409
+    else:
+        ok = list_client.patch_fields(record_id, fields)
 
     if ok:
         catalog_cache.invalidate()
@@ -2270,8 +2212,13 @@ def api_image_info():
     image_folder = Path(Config.IMAGE_FOLDER).resolve()
     full_path = (image_folder / location).resolve()
 
-    if not str(full_path).startswith(str(image_folder)):
+    if not full_path.is_relative_to(image_folder):
         return jsonify({"error": "Forbidden"}), 403
+
+    if not full_path.is_file():
+        full_path = (image_folder / 'WebP' / location).resolve()
+        if not full_path.is_relative_to(image_folder):
+            return jsonify({'error': 'Forbidden'}), 403
 
     if not full_path.exists():
         return jsonify({"error": "Not found"}), 404
@@ -2327,8 +2274,10 @@ def _variant_downloads(key: str, area: str, variant: dict) -> list[dict]:
         else _download_url(area, location, fmt="png")  # on-the-fly until backfilled
     )
     return [
-        {"label": "WEBP", "url": _download_url(area, location)},
-        {"label": "PNG", "url": png_url},
+        {"label": "WEBP", "url": _download_url(area, location),
+         "fileSize": _format_file_size(int(variant.get('fileSize', 0) or 0))},
+        {"label": "PNG", "url": png_url,
+         "fileSize": _format_file_size(int(png.get('fileSize', 0) or 0))},
     ]
 _VARIANT_LABELS = {"hero": "Hero (2560px)", "standard": "Standard (1600px)", "original": "Original"}
 
@@ -2479,7 +2428,11 @@ def image_download():
     root = Config.SHAREPOINT_IMAGE_FOLDER
     sp_path = f"{root}/{area}/{location}" if root else f"{area}/{location}"
 
-    if not fmt and not as_attachment:
+    denied = _delivery_denial(location, area)
+    if denied is not None:
+        return denied
+
+    if not fmt and not as_attachment and not getattr(g, 'recorded_delivery_rights', False):
         if Config.STORAGE_MODE == "sharepoint":
             try:
                 return redirect(get_sp_client().get_file_url(sp_path))
@@ -2547,11 +2500,15 @@ def _serve_image(thumb: bool, proxy_sharepoint: bool = False) -> Response:
     if rel.is_absolute() or ".." in rel.parts:
         return Response("Invalid path", status=400)
 
+    denied = _delivery_denial(location, 'WebP')
+    if denied is not None:
+        return denied
+
     if Config.STORAGE_MODE == "sharepoint":
         try:
             root = Config.SHAREPOINT_IMAGE_FOLDER
             sp_path = f"{root}/WebP/{location}" if root else f"WebP/{location}"
-            if proxy_sharepoint:
+            if proxy_sharepoint or getattr(g, 'recorded_delivery_rights', False):
                 content = get_sp_client().get_file_bytes(sp_path)
                 img = PILImage.open(BytesIO(content))
                 if thumb:
@@ -2635,10 +2592,17 @@ def api_mcp_asset():
     if not location or PurePosixPath(location).is_absolute() or ".." in PurePosixPath(location).parts:
         return Response("Invalid path", status=400)
 
+    denied = _delivery_denial(location, area)
+    if denied is not None:
+        return denied
+
     if Config.STORAGE_MODE == "sharepoint":
         try:
             root = (Config.SHAREPOINT_IMAGE_FOLDER or "").strip().strip("/")
             sp_path = f"{root}/{area}/{location}" if root else f"{area}/{location}"
+            if getattr(g, 'recorded_delivery_rights', False):
+                content = get_sp_client().get_file_bytes(sp_path)
+                return Response(content, mimetype=_IMAGE_MIMETYPES.get(PurePosixPath(location).suffix.lower(), 'application/octet-stream'))
             return redirect(_get_sp_url(sp_path, thumb=False))
         except Exception:
             return Response("Internal server error", status=500)
@@ -5126,6 +5090,8 @@ def api_maintenance_sync_highres():
 @login_required
 def api_maintenance_folder_ingest():
     """SSE stream — trigger an immediate ingest run via the background poller."""
+    if request.args.get('dry_run', '').lower() in {'true', '1', 'yes'}:
+        return jsonify({'error': 'This legacy ingest cannot preview safely. Use the Manager scan. No ingest was started.'}), 409
 
     def generate():
         yield "data: [START]\n\n"

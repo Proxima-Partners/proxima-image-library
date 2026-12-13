@@ -9,7 +9,7 @@ What it covers:
 - Review workflow status transitions and batch approve behavior
 - Thumbnail integrity checks
 - Maintenance endpoint smoke checks
-- UI static checks for badge refresh, approve-all wiring, nested folder filter
+- UI static checks for event-based badge refresh, individual review wiring, nested folder filter
   logic, and load-more pagination wiring
 - Auth-gate behavior in DEV_AUTH_BYPASS=false mode (non-interactive)
 
@@ -167,6 +167,11 @@ def _seed_dataset(image_root: Path) -> List[Dict[str, Any]]:
     for row in fixture_rows:
         webp_path = image_root / "WebP" / row["location"]
         _make_webp(webp_path, row["color"])
+        _write_json(image_root / 'Metadata' / (row['slug'] + '.json'),
+                    {'slug': row['slug'], 'standard': {'location': row['location']},
+                     'rights': {'approvedChannels': ['web'], 'expiration': 'perpetual',
+                                'verification': {'status': 'verified', 'evidence': 'Synthetic T1 fixture',
+                                                 'verifiedBy': 'synthetic-reviewer', 'verifiedOn': '2026-12-12'}}})
         records.append(
             {
                 "id": row["id"],
@@ -352,7 +357,8 @@ def _check_thumbnails(base_url: str) -> CheckResult:
     for img in images:
         path = img.get("location", "")
         resp = requests.get(f"{base_url}/thumbnail", params={"path": path}, timeout=10)
-        if resp.status_code != 200:
+        expected = 200 if img.get('status') == 'approved' else 403
+        if resp.status_code != expected:
             broken.append({"id": img.get("id"), "location": path, "status": resp.status_code})
 
     return CheckResult(
@@ -482,14 +488,15 @@ def _check_concurrency_lock(base_url: str) -> CheckResult:
 def _check_ui_static() -> CheckResult:
     index_html = (REPO_ROOT / "templates" / "index.html").read_text(encoding="utf-8")
     review_html = (REPO_ROOT / "templates" / "review.html").read_text(encoding="utf-8")
-    badge_js = (REPO_ROOT / "static" / "review-badge.js").read_text(encoding="utf-8")
 
     checks = {
-        "badge_module_wired": "filename='review-badge.js'" in index_html and "reviewBadgePoller.start()" in index_html,
-        "badge_visibility_auth_guards": "visibilityState" in badge_js and "authExpired" in badge_js,
-        "badge_pageshow_present": "win.addEventListener('pageshow'" in badge_js,
-        "approve_all_button_present": 'id="approve-all-btn"' in review_html,
-        "approve_all_batch_present": "Promise.all(pending.map" in review_html,
+        "badge_event_refresh_wired": "async function refreshReviewBadge()" in index_html,
+        "badge_visibility_auth_guards": "document.visibilityState === 'hidden'" in index_html and "if (!response.ok) return" in index_html,
+        "badge_pageshow_present": "window.addEventListener('pageshow', refreshReviewBadge)" in index_html,
+        "idle_polling_removed": "setInterval" not in index_html and "reviewBadgePoller.start()" not in index_html,
+        "individual_review_wired": "data-action=\"approved\"" in review_html and "doAction(+card.dataset.idx" in review_html,
+        "review_return_to_pending": "Return to pending" in review_html,
+        "review_concurrency_guard": "saving.has(idx)" in review_html and "expected_status: img.status" in review_html,
         "nested_folder_helper_present": "function locationParent(location)" in index_html,
         "nested_folder_filter_present": "locationParent(img.location)" in index_html,
         "legacy_first_segment_filter_absent": "img.location.split('/')[0]" not in index_html,

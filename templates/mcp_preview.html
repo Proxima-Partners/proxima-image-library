@@ -369,7 +369,7 @@
       <div>
         <div class="page-title">Select Images</div>
         <div class="page-subtitle">
-          Click images to select, then confirm your picks. Stock images will be cataloged with AI-generated alt text.
+          Preview images or select your picks. Saving picks does not add stock to the library.
           Images marked <strong>In Library</strong> are already cataloged.
         </div>
       </div>
@@ -385,19 +385,19 @@
         Select all visible
       </label>
       <span class="counter" id="counter">0 selected</span>
-      <button class="btn-confirm" id="catalog-btn" type="button" disabled>Confirm selection</button>
+      <button class="btn-confirm" id="catalog-btn" type="button" disabled>Save picks and review</button>
     </div>
 
     <!-- Gallery -->
     <div class="gallery" id="gallery">
       {% for image in images %}
         <div class="image-tile"
-             data-image-id="{{ image.id }}"
+             data-image-id="{{ image.candidate_id|default(image.id) }}"
              data-index="{{ image.index }}"
              data-source="{{ image.library | lower }}"
              data-type="{{ image.type }}">
-          <input type="checkbox" class="tile-checkbox" data-index="{{ image.index }}" />
-          <div class="tile-img-wrap"
+          <input type="checkbox" class="tile-checkbox" data-id="{{ image.candidate_id|default(image.id) }}" aria-label="Select {{ image.title }}" {% if not image.download_url and not image.location %}disabled{% endif %} />
+          <div class="tile-img-wrap" role="button" tabindex="0" aria-label="Preview {{ image.title }}"
                data-src="{{ image.download_url }}"
                data-caption="{{ image.title }}{% if image.photographer %} — {{ image.photographer }}{% endif %}">
             <img src="{{ image.download_url }}" alt="{{ image.title }}" loading="lazy" />
@@ -410,6 +410,7 @@
               <div class="tile-phrase">{{ image.phrase }}</div>
             {% endif %}
             <div class="tile-title" title="{{ image.title }}">{{ image.title }}</div>
+            {% if not image.download_url and not image.location %}<p>Image unavailable. Choose another candidate.</p>{% endif %}
             {% if image.photographer %}
               <div class="tile-credit">{{ image.photographer }}</div>
             {% endif %}
@@ -443,7 +444,93 @@
   const SESSION_TOKEN = {{ (session_token or '')|tojson }};
   const images = {{ images|tojson }};
 
-  let selectedIndices = new Set();
+  let selectedIndices = new Set(); // Stable candidate IDs, never array positions.
+  const candidateKey = item => String(item.candidate_id || item.id);
+  const byId = new Map(images.map(item => [candidateKey(item), item]));
+  let galleryVersion = null;
+  let previousFocus = null;
+  const reviewPanel = document.createElement('section');
+  reviewPanel.setAttribute('aria-live', 'polite');
+  document.querySelector('.page-body').appendChild(reviewPanel);
+  function escaped(value) {
+    const node = document.createElement('span'); node.textContent = String(value || '');
+    return node.innerHTML;
+  }
+  async function api(action, body) {
+    const res = await fetch(`/api/mcp/preview/${SESSION_TOKEN}/${action}`, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: {'Content-Type': 'application/json', 'X-CSRF-Token': window.PROXIMA_CSRF_TOKEN || ''},
+      ...(body === undefined ? {} : {body: JSON.stringify(body)})
+    });
+    const payload = await res.json();
+    if (!res.ok) { const error = new Error(payload.error || 'Could not complete this action.'); error.status = res.status; throw error; }
+    return payload.session || payload;
+  }
+  function offerReopen(error) {
+    showToast(error.message);
+    if (error.status !== 404) return;
+    reviewPanel.innerHTML = '<h2>This gallery has expired</h2><p>Your saved picks can be reopened by an authorized reviewer.</p>';
+    const reopen = document.createElement('button');
+    reopen.className = 'btn-confirm';
+    reopen.textContent = 'Reopen saved picks';
+    reopen.addEventListener('click', async () => {
+      reopen.disabled = true;
+      try {
+        const state = await api('reopen', {});
+        galleryVersion = state.version;
+        selectedIndices = new Set(state.selected_ids || []);
+        document.querySelectorAll('.tile-checkbox').forEach(box => { box.checked = selectedIndices.has(box.dataset.id); box.closest('.image-tile').classList.toggle('selected', box.checked); });
+        if (Object.keys(state.receipt || {}).length) renderReceipt(state);
+        else { reviewPanel.innerHTML = '<p>Your picks are available again. Review them before authorizing changes.</p>'; updateCounter(); }
+      } catch (failure) { showToast(failure.message); reopen.disabled = false; }
+    });
+    reviewPanel.appendChild(reopen);
+  }
+  function renderReceipt(session) {
+    const rows = Object.entries(session.receipt || {});
+    reviewPanel.innerHTML = '<h2>Selection results</h2>' + rows.map(([id, item]) =>
+      `<p>${escaped(byId.get(id)?.title || id)} — ${escaped(item.status)}${item.status === 'unknown' ? ': Check outcome before retrying.' : ''}</p>`
+    ).join('') + '<p>Return to your conversation and ask Pete to show your picks for ' + escaped({{ article_title|tojson }}) + '.</p>';
+    if (rows.some(([, item]) => item.status === 'unknown')) {
+      const check = document.createElement('button');
+      check.className = 'btn-confirm';
+      check.textContent = 'Check outcome';
+      check.addEventListener('click', async () => {
+        try { renderReceipt(await api('selection')); }
+        catch (error) { showToast(error.message); }
+      });
+      reviewPanel.appendChild(check);
+    }
+    const failed = rows.filter(([, item]) => item.status === 'failed').map(([id]) => id);
+    if (failed.length) {
+      const retry = document.createElement('button');
+      retry.className = 'btn-confirm';
+      retry.textContent = 'Review ' + failed.length + ' failed images for retry';
+      retry.addEventListener('click', async () => {
+        retry.disabled = true;
+        try {
+          const current = await api('retry', {candidate_ids: failed});
+          galleryVersion = current.version;
+          selectedIndices = new Set(current.selected_ids || []);
+          reviewPanel.innerHTML = '<h2>Confirm retry</h2><p>Only these confirmed failures will be attempted again. Completed and unknown items will stay unchanged.</p>' + failed.map(id => '<p>' + escaped(byId.get(id)?.title || id) + '</p>').join('');
+          const confirm = document.createElement('button');
+          confirm.className = 'btn-confirm';
+          confirm.textContent = 'Authorize retry of ' + failed.length + ' images';
+          confirm.addEventListener('click', async () => {
+            confirm.disabled = true;
+            try {
+              const approval = await api('approve', {candidate_ids: [...selectedIndices], version: galleryVersion});
+              renderReceipt(await api('catalog', {approval_id: approval.id || approval.approval?.id}));
+            } catch (failure) { offerReopen(failure); }
+          });
+          reviewPanel.appendChild(confirm);
+        } catch (failure) { offerReopen(failure); retry.disabled = false; }
+      });
+      reviewPanel.appendChild(retry);
+    }
+    reviewPanel.scrollIntoView({behavior:'smooth'});
+  }
+
   let activeSource = 'all';
 
   // ── Source tabs ───────────────────────────────────────────────────────────
@@ -498,29 +585,32 @@
   const lightboxCaption = document.getElementById('lightbox-caption');
 
   function openLightbox(src, caption) {
+    previousFocus = document.activeElement;
     lightboxImg.src = src;
     lightboxImg.alt = caption;
     lightboxCaption.textContent = caption;
     lightbox.classList.add('open');
+    document.getElementById('lightbox-close').focus();
     document.body.style.overflow = 'hidden';
   }
   function closeLightbox() {
     lightbox.classList.remove('open');
     lightboxImg.src = '';
     document.body.style.overflow = '';
+    previousFocus?.focus();
   }
   document.getElementById('lightbox-close').addEventListener('click', closeLightbox);
   lightbox.addEventListener('click', e => { if (e.target === lightbox) closeLightbox(); });
-  document.addEventListener('keydown', e => { if (e.key === 'Escape') closeLightbox(); });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') closeLightbox(); if (e.key === 'Tab' && lightbox.classList.contains('open')) { e.preventDefault(); document.getElementById('lightbox-close').focus(); } });
 
   // ── Checkbox handling ─────────────────────────────────────────────────────
   function attachTileListeners() {
     document.querySelectorAll('.image-tile').forEach(tile => {
       const checkbox = tile.querySelector('.tile-checkbox');
-      const idx = parseInt(checkbox.dataset.index);
+      const idx = checkbox.dataset.id;
 
       tile.addEventListener('click', e => {
-        if (e.target === checkbox) return;
+        if (checkbox.disabled || e.target === checkbox) return;
         if (e.target.closest('.tile-img-wrap')) return;
         checkbox.checked = !checkbox.checked;
         toggleSelection(idx, checkbox.checked);
@@ -532,8 +622,54 @@
         tile.classList.toggle('selected', checkbox.checked);
       });
 
+      const item = byId.get(idx);
+      if (item && (item.type === 'internal' || item.library === 'internal') && item.location) {
+        const versions = document.createElement('button');
+        versions.textContent = 'Choose download size and format';
+        versions.type = 'button';
+        versions.addEventListener('click', async e => {
+          e.stopPropagation(); versions.disabled = true;
+          try {
+            const response = await fetch('/api/image/variations?path=' + encodeURIComponent(item.location));
+            if (!response.ok || !response.headers.get('Content-Type')?.includes('application/json')) throw new Error('Sign in to the library to view permitted download versions.');
+            const data = await response.json();
+            const options = data.variations || [];
+            const panel = document.createElement('div');
+            panel.setAttribute('role','group'); panel.setAttribute('aria-label', 'Download ' + item.title);
+            const size = document.createElement('select'); size.setAttribute('aria-label','Image size for ' + item.title);
+            const format = document.createElement('select'); format.setAttribute('aria-label','File format for ' + item.title);
+            const details = document.createElement('p');
+            const download = document.createElement('a'); download.textContent = 'Download';
+            options.forEach((version, index) => { const option = document.createElement('option'); option.value = index; option.textContent = version.label; size.appendChild(option); });
+            function updateFormat() {
+              const version = options[Number(size.value)];
+              if (!version) { details.textContent = 'No download versions are available.'; return; }
+              const choices = version.downloads || [];
+              format.replaceChildren();
+              choices.forEach((choice,index) => { const option = document.createElement('option'); option.value = index; option.textContent = choice.label; format.appendChild(option); });
+              format.disabled = version.key === 'original';
+              updateLink();
+            }
+            function updateLink() {
+              const version = options[Number(size.value)];
+              const choice = version?.downloads?.[Number(format.value)];
+              details.textContent = version ? (version.width && version.height ? version.width + ' × ' + version.height + ' px' : 'Dimensions unavailable') + ' · ' + (choice?.fileSize || ((version.key === 'original' || choice?.label?.toUpperCase() === 'WEBP') && version.fileSize ? version.fileSize : 'File size unavailable before conversion')) : '';
+              if (choice) {
+                const url = new URL(choice.url, location.origin);
+                if (url.origin !== location.origin) throw new Error('Download URL must use the library.');
+                download.href = url.href; download.textContent = 'Download ' + choice.label;
+              } else download.removeAttribute('href');
+            }
+            panel.addEventListener('click', e => e.stopPropagation());
+            size.addEventListener('change', updateFormat); format.addEventListener('change', updateLink);
+            panel.append(size, format, details, download); tile.appendChild(panel); updateFormat(); versions.remove();
+          } catch (error) { showToast(error.message); versions.disabled = false; }
+        });
+        tile.querySelector('.tile-meta').appendChild(versions);
+      }
       const imgWrap = tile.querySelector('.tile-img-wrap');
       if (imgWrap) {
+        imgWrap.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); imgWrap.click(); } });
         imgWrap.addEventListener('click', () => {
           openLightbox(imgWrap.dataset.src, imgWrap.dataset.caption || '');
         });
@@ -548,10 +684,10 @@
   }
 
   document.getElementById('select-all').addEventListener('change', e => {
-    const visible = Array.from(document.querySelectorAll('.image-tile:not(.hidden-tile) .tile-checkbox'));
+    const visible = Array.from(document.querySelectorAll('.image-tile:not(.hidden-tile) .tile-checkbox:not(:disabled)'));
     visible.forEach(cb => {
       cb.checked = e.target.checked;
-      const idx = parseInt(cb.dataset.index);
+      const idx = cb.dataset.id;
       const tile = cb.closest('.image-tile');
       if (e.target.checked) { selectedIndices.add(idx); tile.classList.add('selected'); }
       else { selectedIndices.delete(idx); tile.classList.remove('selected'); }
@@ -560,112 +696,58 @@
   });
 
   function updateSelectAllState() {
-    const visible = document.querySelectorAll('.image-tile:not(.hidden-tile) .tile-checkbox');
+    const visible = document.querySelectorAll('.image-tile:not(.hidden-tile) .tile-checkbox:not(:disabled)');
     const checked = document.querySelectorAll('.image-tile:not(.hidden-tile) .tile-checkbox:checked');
     document.getElementById('select-all').checked = visible.length > 0 && checked.length === visible.length;
   }
 
   function updateCounter() {
     const n = selectedIndices.size;
-    document.getElementById('counter').textContent = `${n} selected`;
+    document.getElementById('counter').textContent = `${n} selected across all sources`;
     document.getElementById('catalog-btn').disabled = n === 0;
   }
 
-  // ── Confirm selection ─────────────────────────────────────────────────────
+  // Saving a shortlist and authorizing catalog writes are separate steps.
   document.getElementById('catalog-btn').addEventListener('click', async () => {
     if (!selectedIndices.size) return;
-    const catalogBtn = document.getElementById('catalog-btn');
-    const selected = Array.from(selectedIndices).map(i => images[i]).filter(Boolean);
-
-    if (SESSION_TOKEN) {
-      try {
-        catalogBtn.disabled = true;
-        catalogBtn.textContent = 'Cataloging...';
-        const res = await fetch(`/api/mcp/preview/${SESSION_TOKEN}/select`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ selected }),
-        });
-        const payload = await res.json();
-        if (!res.ok) {
-          throw new Error(payload.error || 'Cataloging failed');
-        }
-
-        const internalCount = payload.internal_count || 0;
-        const stockCount = payload.stock_count || 0;
-        const catalogedCount = payload.cataloged_count || 0;
-        const failureCount = payload.failure_count || 0;
-        let desc = '';
-
-        if (stockCount === 0) {
-          desc = `${internalCount} internal image${internalCount !== 1 ? 's' : ''} selected. No new cataloging needed.`;
-        } else {
-          desc = `${catalogedCount} of ${stockCount} stock image${stockCount !== 1 ? 's were' : ' was'} cataloged.`;
-          if (failureCount) {
-            desc += ` ${failureCount} failed.`;
+    const button = document.getElementById('catalog-btn');
+    button.disabled = true;
+    try {
+      if (!SESSION_TOKEN) throw new Error('Ask Pete to open a saved gallery before adding images.');
+      if (galleryVersion === null) galleryVersion = (await api('selection')).version;
+      const ids = [...selectedIndices];
+      const saved = await api('picks', {candidate_ids: ids, version: galleryVersion});
+      galleryVersion = saved.version;
+      reviewPanel.innerHTML = '<h2>Review saved picks</h2>' + ids.map(id => {
+        const item = byId.get(id);
+        return `<p>${escaped(item.title)} — ${item.type === 'internal' || item.library === 'internal' ? 'Already in library' : 'Proposed addition; rights will be checked before saving'}</p>`;
+      }).join('') + '<p>Saving these picks has not added images to the library.</p>';
+      const stock = ids.filter(id => { const i = byId.get(id); return i.type !== 'internal' && i.library !== 'internal'; });
+      if (stock.length) {
+        const approve = document.createElement('button');
+        approve.className = 'btn-confirm';
+        approve.textContent = `Authorize and add ${stock.length} stock images`;
+        approve.addEventListener('click', async () => {
+          approve.disabled = true;
+          try {
+            const approved = await api('approve', {candidate_ids: ids, version: galleryVersion});
+            const result = await api('catalog', {approval_id: approved.id || approved.approval?.id});
+            renderReceipt(result);
+          } catch (error) {
+            // The POST may have committed. Never silently replay it.
+            try { renderReceipt(await api('selection')); } catch (_) {}
+            showToast(error.message + ' Check outcome before trying again.');
           }
-        }
-
-        const failureLines = (payload.failures || []).slice(0, 3)
-          .map(f => `<div style="margin-top:6px;color:#b91c1c;">- ${f.title || 'Untitled'}: ${f.error || 'Failed'}</div>`)
-          .join('');
-
-        document.querySelector('.page-body').innerHTML = `
-          <div class="state-panel">
-            <div class="state-icon">✅</div>
-            <div class="state-title">Cataloging complete</div>
-            <div class="state-msg">${desc}<br>Go back to Claude for the final summary.${failureLines}</div>
-          </div>`;
-      } catch (err) {
-        showToast('Failed to catalog selection: ' + err.message);
-        catalogBtn.disabled = false;
-        catalogBtn.textContent = 'Catalog Selected';
-      }
-      return;
-    }
-
-    // Direct catalog (no session token — standalone mode)
-    openCatalogModal();
-    catalogImages(selected);
-  });
-
-  // ── Catalog (standalone mode) ─────────────────────────────────────────────
-  async function catalogImages(items) {
-    const logEl = document.getElementById('catalog-log');
-    const fillEl = document.getElementById('catalog-status-fill');
-    logEl.innerHTML = '';
-    for (let i = 0; i < items.length; i++) {
-      const img = items[i];
-      try {
-        logEl.innerHTML += `<div>📥 Cataloging: <strong>${img.title}</strong>…</div>`;
-        logEl.scrollTop = logEl.scrollHeight;
-        const res = await fetch('/api/mcp/catalog-stock', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-MCP-Secret': '{{ mcp_secret|default("") }}' },
-          body: JSON.stringify({ download_url: img.download_url, filename: img.filename,
-            title: img.title, tags: img.tags, photographer: img.photographer, source: img.library }),
         });
-        if (!res.ok) {
-          const err = await res.json();
-          logEl.innerHTML += `<div class="err">❌ Failed: ${err.error || 'Unknown error'}</div>`;
-        } else {
-          const r = await res.json();
-          logEl.innerHTML += `<div>✅ Added to <strong>${r.location || 'Library'}</strong></div>`;
-        }
-      } catch (err) {
-        logEl.innerHTML += `<div class="err">❌ Error: ${err.message}</div>`;
+        reviewPanel.appendChild(approve);
       }
-      fillEl.style.width = ((i + 1) / items.length * 100) + '%';
-      logEl.scrollTop = logEl.scrollHeight;
-    }
-    logEl.innerHTML += `<div style="margin-top:8px;font-weight:600;">✨ Done — ${items.length} image(s) cataloged.</div>`;
-    document.getElementById('catalog-actions').innerHTML =
-      '<button class="catalog-confirm" onclick="location.reload()">Close</button>';
-  }
-
-  function openCatalogModal() { document.getElementById('catalog-overlay').classList.add('active'); }
-  function closeCatalogModal() { document.getElementById('catalog-overlay').classList.remove('active'); }
-  document.getElementById('catalog-cancel').addEventListener('click', closeCatalogModal);
+      const keep = document.createElement('p');
+      keep.textContent = 'You can keep these picks without adding stock. Return to your conversation and ask Pete to show your picks.';
+      reviewPanel.appendChild(keep);
+      reviewPanel.scrollIntoView({behavior:'smooth'});
+    } catch (error) { showToast(error.message); }
+    finally { button.disabled = selectedIndices.size === 0; }
+  });
 
   // ── Toast ─────────────────────────────────────────────────────────────────
   function showToast(msg) {
@@ -679,6 +761,19 @@
   document.addEventListener('DOMContentLoaded', () => {
     if (!images.length) return;
 
+    if (SESSION_TOKEN) {
+      api('selection').then(session => {
+        galleryVersion = session.version;
+        for (const id of (session.selected_ids || [])) {
+          if (!byId.has(id)) continue;
+          selectedIndices.add(id);
+          const box = [...document.querySelectorAll('.tile-checkbox')].find(node => node.dataset.id === id);
+          if (box) { box.checked = true; box.closest('.image-tile').classList.add('selected'); }
+        }
+        updateCounter();
+        if (Object.keys(session.receipt || {}).length) renderReceipt(session);
+      }).catch(offerReopen);
+    }
     buildSourceTabs();
     attachTileListeners();
     updateCounter();
@@ -688,7 +783,7 @@
       images.forEach((item, idx) => {
         if (item.type === 'internal' || item.library === 'internal') {
           const src = resolvedSrc(item);
-          const tile = document.querySelector(`.image-tile[data-index="${idx}"]`);
+          const tile = document.querySelector(`.image-tile[data-image-id="${candidateKey(item)}"]`);
           if (!tile) return;
           const img = tile.querySelector('.tile-img-wrap img');
           const wrap = tile.querySelector('.tile-img-wrap');

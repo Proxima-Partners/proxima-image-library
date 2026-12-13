@@ -306,6 +306,9 @@
     .btn-ghost:hover {
       background: #f9fafb;
     }
+    :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+    .badge-unknown { background: #fef3c7; color: #713f12; }
+    .badge-skipped { background: #e5e7eb; color: #374151; }
   </style>
 </head>
 <body>
@@ -326,11 +329,11 @@
     <h2>Upload &amp; Catalog Images</h2>
     <p class="subtitle">
       Upload images to process them through the full pipeline: transform to WebP,
-      generate alt text and tags with Claude, and store in SharePoint with metadata.
+      generate alt text and tags with the configured analysis provider, and store in SharePoint with metadata.
     </p>
 
     <!-- Drop zone -->
-    <div class="drop-zone" id="drop-zone">
+    <div class="drop-zone" id="drop-zone" role="button" tabindex="0" aria-label="Choose images to upload">
       <div class="drop-icon">📁</div>
       <div class="drop-label">Drag &amp; drop images here, or <span>browse files</span></div>
       <div class="drop-formats">JPEG · PNG · WebP · GIF</div>
@@ -375,7 +378,7 @@
 
   <div id="upload-done-overlay" class="upload-done-overlay hidden" aria-hidden="true">
     <div class="upload-done-modal" role="dialog" aria-labelledby="upload-done-title" aria-modal="true">
-      <div id="upload-done-title" class="upload-done-title">Cataloging Complete</div>
+      <div id="upload-done-title" class="upload-done-title">Upload outcomes</div>
       <div id="upload-done-text" class="upload-done-text"></div>
       <div class="upload-done-actions">
         <button id="upload-done-stay" class="btn-ghost" type="button">Stay Here</button>
@@ -405,12 +408,24 @@
 
   uploadDoneStay.addEventListener('click', () => {
     uploadDoneOverlay.classList.add('hidden');
+    uploadDoneOverlay.setAttribute('aria-hidden', 'true');
+    processBtn.focus();
   });
   uploadDoneHome.addEventListener('click', () => {
     window.location.href = '/';
   });
 
-  let selectedFiles = []; // Array of File objects
+  uploadDoneOverlay.addEventListener('keydown', e => {
+    if (e.key === 'Escape') uploadDoneStay.click();
+    if (e.key === 'Tab') {
+      if (e.shiftKey && document.activeElement === uploadDoneStay) { e.preventDefault(); uploadDoneHome.focus(); }
+      else if (!e.shiftKey && document.activeElement === uploadDoneHome) { e.preventDefault(); uploadDoneStay.focus(); }
+    }
+  });
+
+  let selectedFiles = []; // Array of distinct File objects, including same-name photos
+  let processing = false;
+  function esc(s) { return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
   {% if is_admin %}
   const IS_ADMIN = true;
   const SIZE_LIMIT_BYTES = {{ admin_max_request_mb }} * 1024 * 1024; // {{ admin_max_request_mb }} MB (admin)
@@ -420,7 +435,8 @@
   {% endif %}
 
   // ── Drag & drop ──────────────────────────────────────────────────────────
-  dropZone.addEventListener('click', () => fileInput.click());
+  dropZone.addEventListener('click', e => { if (e.target !== fileInput) fileInput.click(); });
+  dropZone.addEventListener('keydown', e => { if (e.target === dropZone && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); fileInput.click(); } });
 
   dropZone.addEventListener('dragover', e => {
     e.preventDefault();
@@ -444,16 +460,19 @@
   function addFiles(files) {
     for (const f of files) {
       const ext = f.name.slice(f.name.lastIndexOf('.')).toLowerCase();
-      if (!ALLOWED_EXTS.has(ext)) continue;
-      // Skip duplicates by name
-      if (selectedFiles.find(x => x.name === f.name)) continue;
+      if (!ALLOWED_EXTS.has(ext)) {
+        const skipped = createResultCard(f.name); skipped.setStatus('skipped'); skipped.appendLog('Unsupported file type. Choose JPEG, PNG, WebP or GIF.');
+        resultsPane.style.display = 'block'; resultsEl.appendChild(skipped.el); continue;
+      }
+      // Object identity avoids silently discarding two different same-name photos.
+      if (selectedFiles.includes(f)) continue;
       selectedFiles.push(f);
     }
     renderFileList();
   }
 
-  function removeFile(name) {
-    selectedFiles = selectedFiles.filter(f => f.name !== name);
+  function removeFile(file) {
+    selectedFiles = selectedFiles.filter(f => f !== file);
     renderFileList();
   }
 
@@ -470,12 +489,12 @@
       chip.className = 'file-chip';
       chip.innerHTML = `
         <span class="file-icon">${icon}</span>
-        <span class="file-name" title="${f.name}">${f.name}</span>
+        <span class="file-name" title="${esc(f.name)}">${esc(f.name)}</span>
         <span class="file-size">${size}</span>
-        <button class="remove-btn" title="Remove" data-name="${f.name}">✕</button>
+        <button class="remove-btn" title="Remove" aria-label="Remove ${esc(f.name)}">✕</button>
       `;
       chip.querySelector('.remove-btn').addEventListener('click', e => {
-        removeFile(e.currentTarget.dataset.name);
+        removeFile(f);
       });
       fileListEl.appendChild(chip);
     }
@@ -507,22 +526,24 @@
 
   function updateProcessBtn() {
     const totalBytes = selectedFiles.reduce((sum, f) => sum + f.size, 0);
-    processBtn.disabled = selectedFiles.length === 0 || totalBytes > SIZE_LIMIT_BYTES;
+    processBtn.disabled = processing || selectedFiles.length === 0 || totalBytes > SIZE_LIMIT_BYTES;
   }
 
   // ── Processing ────────────────────────────────────────────────────────────
   processBtn.addEventListener('click', startProcessing);
 
   async function startProcessing() {
-    if (selectedFiles.length === 0) return;
-
+    if (processing || selectedFiles.length === 0) return;
+    processing = true;
+    const batch = selectedFiles.slice();
+    selectedFiles = [];
+    renderFileList();
     processBtn.disabled = true;
     resultsPane.style.display = 'block';
-    resultsEl.innerHTML = '';
 
     // Stage all files
     const formData = new FormData();
-    for (const f of selectedFiles) formData.append('files', f);
+    for (const f of batch) formData.append('files', f);
 
     let staged;
     try {
@@ -533,9 +554,8 @@
       }
       staged = data.staged || [];
     } catch (err) {
-      alert(`Upload failed: ${err.message}`);
-      processBtn.disabled = false;
-      return;
+      for (const file of batch) { const card = createResultCard(file.name); card.setStatus('error'); card.appendLog('Could not stage this upload. Image processing was not started. Choose this file again to retry.', 'error'); resultsEl.appendChild(card.el); }
+      processing = false; updateProcessBtn(); return;
     }
 
     // Create a result card for each staged file
@@ -552,8 +572,7 @@
     }
 
     if (!staged.some(s => s.id)) {
-      processBtn.disabled = false;
-      return;
+      processing = false; updateProcessBtn(); return;
     }
 
     resultsPane.scrollIntoView({ behavior: 'smooth' });
@@ -597,7 +616,7 @@
 
           if (msg.startsWith('[ERROR]')) {
             card.appendLog(msg.slice(7).trim(), 'error');
-            card.setStatus('error');
+            card.setStatus('unknown');
             finish();
             return;
           }
@@ -620,7 +639,7 @@
             'Processing connection was lost. Server status is unknown; check the library before retrying this file.',
             'error'
           );
-          card.setStatus('error');
+          card.setStatus('unknown');
           finish();
         };
       });
@@ -628,12 +647,13 @@
 
     const doneCount = resultsEl.querySelectorAll('.badge-done').length;
     const errorCount = resultsEl.querySelectorAll('.badge-error').length;
-    if (doneCount || errorCount) {
-      uploadDoneText.textContent = `${doneCount} completed, ${errorCount} failed. Click Done to return Home.`;
-      uploadDoneOverlay.classList.remove('hidden');
-    }
-
-    processBtn.disabled = false;
+    const unknownCount = resultsEl.querySelectorAll('.badge-unknown').length;
+    const skippedCount = resultsEl.querySelectorAll('.badge-skipped').length;
+    uploadDoneText.textContent = `${doneCount} submitted for review, ${errorCount} failed, ${unknownCount} need outcome verification, ${skippedCount} skipped. Check the library before retrying an uncertain file.`;
+    uploadDoneOverlay.classList.remove('hidden');
+    uploadDoneOverlay.setAttribute('aria-hidden', 'false');
+    uploadDoneStay.focus();
+    processing = false; updateProcessBtn();
   }
 
   // ── Result card helpers ───────────────────────────────────────────────────
@@ -642,7 +662,7 @@
     el.className = 'result-card';
     el.innerHTML = `
       <div class="result-card-header">
-        <span class="rc-filename" title="${filename}">${filename}</span>
+        <span class="rc-filename" title="${esc(filename)}">${esc(filename)}</span>
         <span class="status-badge badge-pending">Queued</span>
       </div>
       <div class="result-card-progress" aria-live="polite">
@@ -693,8 +713,8 @@
     }
 
     function setStatus(status) {
-      const labels = { pending: 'Queued', running: 'Processing…', done: 'Done', error: 'Error' };
-      const classes = { pending: 'badge-pending', running: 'badge-running', done: 'badge-done', error: 'badge-error' };
+      const labels = { pending: 'Queued', running: 'Processing…', done: 'Submitted for review', error: 'Failed', unknown: 'Outcome unknown', skipped: 'Skipped' };
+      const classes = { pending: 'badge-pending', running: 'badge-running', done: 'badge-done', error: 'badge-error', unknown: 'badge-unknown', skipped: 'badge-skipped' };
       badgeEl.textContent = labels[status] || status;
       badgeEl.className = `status-badge ${classes[status] || ''}`;
 
@@ -704,12 +724,16 @@
         stepEl.textContent = 'Connecting to processing service…';
         updateTiming();
         timerId = window.setInterval(updateTiming, 1000);
-      } else if (status === 'done' || status === 'error') {
+      } else if (['done', 'error', 'unknown', 'skipped'].includes(status)) {
         if (timerId) window.clearInterval(timerId);
         timerId = null;
         updateTiming();
         timingEl.classList.remove('is-waiting');
-        if (status === 'done') stepEl.textContent = 'Processing complete';
+        if (status === 'done') stepEl.textContent = 'Saved. Waiting for review.';
+        if (status === 'unknown') {
+          stepEl.textContent = 'Check the library before retrying this file.';
+          const check = document.createElement('a'); check.href = '/'; check.target = '_blank'; check.rel = 'noopener'; check.textContent = 'Open library to check outcome'; el.appendChild(check);
+        }
       }
     }
 
@@ -731,17 +755,17 @@
 
       const tagChips = (result.tags || '').split(',')
         .map(t => t.trim()).filter(Boolean)
-        .map(t => `<span class="tag-chip">${t}</span>`)
+        .map(t => `<span class="tag-chip">${esc(t)}</span>`)
         .join('');
 
       meta.innerHTML = `
         <div class="meta-row">
           <span class="meta-label">Filename</span>
-          <span class="meta-value">${result.filename || '—'}</span>
+          <span class="meta-value">${esc(result.filename || '—')}</span>
         </div>
         <div class="meta-row">
           <span class="meta-label">Alt text</span>
-          <span class="meta-value">${result.alt_text || '—'}</span>
+          <span class="meta-value">${esc(result.alt_text || '—')}</span>
         </div>
         <div class="meta-row">
           <span class="meta-label">Tags</span>
@@ -749,7 +773,7 @@
         </div>
         <div class="meta-row">
           <span class="meta-label">Location</span>
-          <span class="meta-value">${result.location || '—'}</span>
+          <span class="meta-value">${esc(result.location || '—')}</span>
         </div>
       `;
       el.appendChild(meta);

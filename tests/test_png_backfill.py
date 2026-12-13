@@ -126,6 +126,10 @@ def client(monkeypatch, tmp_path):
     importlib.reload(config_module)
     app_module = importlib.reload(app_module)
     app_module.app.config.update(TESTING=True)
+    from src.local_client import LocalClient
+    catalog = LocalClient(tmp_path / 'catalog.json')
+    catalog.create_record('wide.webp', location='Banners/wide.webp', slug='wide', status='approved')
+    monkeypatch.setattr(app_module, 'get_client', lambda: catalog)
     return app_module.app.test_client()
 
 
@@ -133,6 +137,14 @@ def _login(client, email="user@example.com"):
     with client.session_transaction() as sess:
         sess["user"] = {"preferred_username": email}
         sess["_csrf_token"] = "t"
+
+
+def _permit_web(tmp_path):
+    metadata = read_metadata('wide', storage_mode='local', image_folder=str(tmp_path))
+    metadata['rights'].update(approvedChannels=['web'], expiration='perpetual',
+                              verification={'status': 'verified', 'verifiedBy': 'synthetic-reviewer',
+                                            'verifiedOn': '2026-12-12', 'evidence': 'Synthetic delivery fixture'})
+    write_metadata(metadata, storage_mode='local', image_folder=str(tmp_path))
 
 
 def test_download_requires_login(client, tmp_path):
@@ -144,6 +156,7 @@ def test_download_requires_login(client, tmp_path):
 def test_download_stored_png_as_attachment(client, tmp_path):
     record, _ = _seed(tmp_path)
     _run(record, tmp_path)
+    _permit_web(tmp_path)
     _login(client)
     response = client.get("/image/download?area=Hero-PNG&path=Banners/wide.png&download=1")
     assert response.status_code == 200
@@ -154,6 +167,7 @@ def test_download_stored_png_as_attachment(client, tmp_path):
 def test_mcp_asset_serves_stored_png(client, tmp_path):
     record, _ = _seed(tmp_path)
     _run(record, tmp_path)
+    _permit_web(tmp_path)
     response = client.get(
         "/api/mcp/asset?area=PNG&path=Banners/wide.png&key=test-mcp-secret"
     )
@@ -163,6 +177,7 @@ def test_mcp_asset_serves_stored_png(client, tmp_path):
 
 def test_download_webp_attachment_and_png_fallback_conversion(client, tmp_path):
     _seed(tmp_path)
+    _permit_web(tmp_path)
     _login(client)
     webp = client.get("/image/download?area=WebP&path=Banners/wide.webp&download=1")
     assert webp.mimetype == "image/webp"

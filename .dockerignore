@@ -16,6 +16,12 @@
 !static/review-badge.js
 !tests/
 !tests/test_*.py
+!manager/
+!manager/**/*.py
+!manager/*.js
+!manager/*.swift
+!manager/templates/
+!manager/templates/**/*.html
 # Defense in depth after inclusions, including nested hidden files/directories.
 **/.*
 **/__pycache__/**

@@ -39,6 +39,20 @@ def security_app(monkeypatch, tmp_path):
     importlib.reload(config_module)
     app_module = importlib.reload(app_module)
     app_module.app.config.update(TESTING=True)
+    from src.local_client import LocalClient
+    from src.image_metadata import write_metadata
+    catalog = LocalClient(tmp_path / 'catalog.json')
+    monkeypatch.setattr(app_module, 'get_client', lambda: catalog)
+    for slug, folder, area in [('wide-image', 'Banners', 'Hero'),
+                               ('browser-test', 'Community', 'WebP'),
+                               ('signed-test', 'Community', 'WebP')]:
+        location = folder + '/' + slug + '.webp'
+        catalog.create_record(slug + '.webp', location=location, slug=slug, status='approved')
+        write_metadata({'slug': slug, 'hero' if area == 'Hero' else 'standard': {'location': location},
+                        'rights': {'approvedChannels': ['web'], 'expiration': 'perpetual',
+                                   'verification': {'status': 'verified', 'evidence': 'Synthetic delivery fixture',
+                                                    'verifiedBy': 'synthetic-reviewer', 'verifiedOn': '2026-12-12'}}},
+                       storage_mode='local', image_folder=str(tmp_path))
     return app_module.app
 
 
@@ -357,7 +371,7 @@ def test_mcp_thumbnail_accepts_key_on_browser_get(client, tmp_path):
     assert response.status_code == 200
     assert response.content_type == "image/jpeg"
     assert response.data.startswith(b"\xff\xd8")
-    assert response.headers["Cache-Control"] == "public, max-age=300"
+    assert response.headers["Cache-Control"] == "private, no-store"
 
 
 def test_mcp_thumbnail_accepts_short_lived_signed_url(client, tmp_path):
@@ -378,7 +392,7 @@ def test_mcp_thumbnail_accepts_short_lived_signed_url(client, tmp_path):
 
     assert response.status_code == 200
     assert response.content_type == "image/jpeg"
-    assert response.headers["Cache-Control"].startswith("public, max-age=")
+    assert response.headers["Cache-Control"] == "private, no-store"
 
 
 def test_mcp_thumbnail_rejects_expired_or_tampered_signature(client, tmp_path):
@@ -418,6 +432,9 @@ def test_mcp_thumbnail_proxies_sharepoint_bytes_without_redirect(client, monkeyp
     Image.new("RGB", (320, 180), color=(20, 90, 140)).save(buf, format="WEBP")
 
     class FakeSharePointClient:
+        def list_folder(self, path):
+            return []  # Explicit legacy fixture without recorded rights metadata.
+
         def get_file_bytes(self, path):
             assert path.endswith("/WebP/Community/browser-test.webp")
             return buf.getvalue()
@@ -427,6 +444,19 @@ def test_mcp_thumbnail_proxies_sharepoint_bytes_without_redirect(client, monkeyp
 
     monkeypatch.setattr(app_module.Config, "STORAGE_MODE", "sharepoint")
     monkeypatch.setattr(app_module, "get_sp_client", lambda: FakeSharePointClient())
+    from src.rights_index import build_index
+    from src.image_metadata import read_metadata
+    metadata = read_metadata('browser-test', storage_mode='local', image_folder=app_module.Config.IMAGE_FOLDER)
+    record = next(r for r in app_module.get_client().get_all_records() if r['fields']['Slug'] == 'browser-test')
+    accepted = build_index([('browser-test.json', metadata)], 'fixture-generation', complete=True, catalog_records=[record])
+    class FakeAcceptedIndex:
+        def __init__(self, config, source):
+            pass
+        def lookup(self, location, area):
+            return accepted, ['browser-test.json'], False
+        def read_sidecar(self, name):
+            return metadata
+    monkeypatch.setattr('src.rights_index_graph.GraphRightsIndex', FakeAcceptedIndex)
 
     response = client.get(
         "/api/mcp/thumbnail",
