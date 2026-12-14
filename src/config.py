@@ -114,11 +114,11 @@ class Config:
     UNSPLASH_ACCESS_KEY = os.getenv("UNSPLASH_ACCESS_KEY", "")
 
     @staticmethod
-    def validate_runtime() -> None:
-        """Validate runtime safety constraints that must hold in every mode."""
-        from src.sharepoint_auth import authentication_mode, certificate_credential
-        if authentication_mode() == 'certificate':
-            certificate_credential()
+    def validate_runtime():
+        """Validate runtime settings and return the optional pilot sign-in policy."""
+        from src.sharepoint_auth import certificate_credential
+        from src.staff_auth import staff_sign_in
+        reader = certificate_credential()
         if Config.DEV_AUTH_BYPASS and not Config.TEST_MODE:
             raise ValueError(
                 "Invalid configuration: DEV_AUTH_BYPASS=true is only allowed when TEST_MODE=true"
@@ -137,6 +137,8 @@ class Config:
                 raise ValueError(
                     "Invalid configuration: FLASK_SECRET_KEY must be set to a strong random secret in non-test mode"
                 )
+
+        return staff_sign_in(Config, reader)
 
     @staticmethod
     def validate():

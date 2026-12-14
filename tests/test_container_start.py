@@ -25,5 +25,6 @@ def test_startup_replaces_process_without_shell_and_preserves_single_worker(port
     assert calls == [(sys.executable, [
         sys.executable, "-m", "gunicorn", f"--bind=0.0.0.0:{expected}",
         "--workers=1", "--timeout=300", "--keep-alive=5",
-        "--access-logfile=-", "--error-logfile=-", "src.app:app",
+        "--access-logfile=-", '--access-logformat=%(h)s %(t)s "%(m)s %(U)s %(H)s" %(s)s %(b)s',
+        "--error-logfile=-", "src.app:app",
     ])]

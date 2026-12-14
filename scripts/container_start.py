@@ -16,7 +16,8 @@ def gunicorn_command(port: str) -> list[str]:
         sys.executable, "-m", "gunicorn",
         f"--bind=0.0.0.0:{int(port)}",
         "--workers=1", "--timeout=300", "--keep-alive=5",
-        "--access-logfile=-", "--error-logfile=-", "src.app:app",
+        "--access-logfile=-", '--access-logformat=%(h)s %(t)s "%(m)s %(U)s %(H)s" %(s)s %(b)s',
+        "--error-logfile=-", "src.app:app",
     ]
 
 

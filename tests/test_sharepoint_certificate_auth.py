@@ -303,3 +303,144 @@ def test_real_app_import_rejects_invalid_certificate_before_readiness(monkeypatc
                             env=environment, timeout=30)
     assert result.returncode != 0 and CONFIG_ERROR in result.stderr
     assert CANARY not in result.stderr + result.stdout
+
+
+STAFF = "11111111-2222-4333-8444-555555555555"
+TESTER = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+BASE_URL = "https://staff.example.test"
+
+
+@pytest.fixture(scope="module")
+def staff_pair():
+    return material()
+
+
+@pytest.fixture
+def pilot(monkeypatch, valid, staff_pair):
+    from src.config import Config
+    configure(monkeypatch, valid[2])
+    for name, value in dict(MSAL_AUTH_MODE="certificate", MSAL_CLIENT_CERTIFICATE_PEM=staff_pair[2],
+                            MSAL_ALLOWED_OBJECT_ID=TESTER, MSAL_TENANT_ID=TENANT,
+                            APP_READ_ONLY="true", INGEST_POLLER_ENABLED="false").items():
+        monkeypatch.setenv(name, value)
+    for name, value in dict(MSAL_CLIENT_ID=STAFF, MSAL_TENANT_ID=TENANT, MSAL_CLIENT_SECRET="",
+                            MSAL_AUTHORITY=f"https://login.microsoftonline.com/{TENANT}",
+                            APP_BASE_URL=BASE_URL, MSAL_REDIRECT_URI=BASE_URL + "/auth/callback",
+                            SESSION_COOKIE_SECURE=True, SESSION_COOKIE_SAMESITE="Lax",
+                            DEV_AUTH_BYPASS=False, TEST_MODE=False, FLASK_SECRET_KEY="x" * 48,
+                            STORAGE_MODE="sharepoint", SHAREPOINT_DRIVE_ID="test-drive",
+                            SHAREPOINT_LIST_NAME="99999999-2222-4333-8444-555555555555",
+                            SHAREPOINT_SITE_ID="test-site", ALLOW_LEGACY_UNVERIFIED_DELIVERY=False).items():
+        monkeypatch.setattr(Config, name, value)
+    return Config
+
+
+@pytest.mark.parametrize("field,value", [
+    ("MSAL_CLIENT_ID", CLIENT), ("MSAL_CLIENT_SECRET", CANARY), ("MSAL_AUTH_MODE", "client_secret"),
+    ("MSAL_AUTH_MODE", "other"), ("MSAL_CLIENT_CERTIFICATE_PEM", ""), ("MSAL_ALLOWED_OBJECT_ID", ""),
+    ("MSAL_TENANT_ID", STAFF), ("SESSION_COOKIE_SECURE", False), ("TEST_MODE", True),
+    ("MSAL_REDIRECT_URI", "https://other.example.test/auth/callback"), ("STORAGE_MODE", "local"),
+    ("SHAREPOINT_LIST_NAME", "Assets"), ("APP_READ_ONLY", "false"), ("INGEST_POLLER_ENABLED", "true"),
+    ("ALLOW_LEGACY_UNVERIFIED_DELIVERY", True),
+])
+def test_pilot_rejects_unsafe_settings(pilot, monkeypatch, field, value):
+    if hasattr(pilot, field):
+        monkeypatch.setattr(pilot, field, value)
+    else:
+        monkeypatch.setenv(field, value)
+    with pytest.raises(ValueError) as exc:
+        pilot.validate_runtime()
+    assert CANARY not in str(exc.value)
+
+
+def test_pilot_requires_distinct_reader(pilot, monkeypatch, valid):
+    monkeypatch.setenv("MSAL_CLIENT_CERTIFICATE_PEM", valid[2])
+    with pytest.raises(ValueError, match="Invalid pilot"):
+        pilot.validate_runtime()
+    monkeypatch.delenv("SHAREPOINT_CLIENT_CERTIFICATE_PEM")
+    monkeypatch.delenv("SHAREPOINT_AUTH_MODE")
+    with pytest.raises(ValueError, match="Invalid pilot"):
+        pilot.validate_runtime()
+
+
+def test_real_msal_authorization_code_uses_fresh_staff_assertions(pilot, staff_pair, monkeypatch):
+    import jwt
+    import msal
+    from requests import Response
+    import src.app as web
+
+    policy = pilot.validate_runtime()
+    monkeypatch.setattr(web, "Config", pilot)
+    monkeypatch.setattr(web, "_pilot_sign_in", policy)
+    monkeypatch.setattr(web, "_msal_app_instance", None)
+    calls = []
+
+    def response(status, body):
+        r = Response()
+        r.status_code = status
+        r._content = json.dumps(body).encode()
+        return r
+
+    class OfflineEntra:
+        def get(self, url, **kwargs):
+            assert url == pilot.MSAL_AUTHORITY + "/v2.0/.well-known/openid-configuration"
+            return response(200, dict(issuer=pilot.MSAL_AUTHORITY + "/v2.0",
+                                      authorization_endpoint=pilot.MSAL_AUTHORITY + "/oauth2/v2.0/authorize",
+                                      token_endpoint=policy.signer.token_url))
+
+        def post(self, url, data, **kwargs):
+            assert url == policy.signer.token_url
+            assert data["grant_type"] == "authorization_code" and data["client_id"] == STAFF
+            assert "client_secret" not in data and data["client_assertion_type"].endswith(":jwt-bearer")
+            claims = jwt.decode(data["client_assertion"], staff_pair[1].public_key(),
+                                algorithms=["PS256"], audience=url, issuer=STAFF)
+            assert claims["sub"] == STAFF
+            calls.append(claims["jti"])
+            return response(400, {"error": "invalid_grant"})
+
+    constructor = msal.ConfidentialClientApplication
+    monkeypatch.setattr(msal, "ConfidentialClientApplication",
+                        lambda *a, **kw: constructor(*a, http_client=OfflineEntra(), **kw))
+    for _ in range(2):
+        client = web._msal_app()
+        flow = client.initiate_auth_code_flow(pilot.MSAL_SCOPES, redirect_uri=pilot.MSAL_REDIRECT_URI)
+        assert "offline_access" not in flow["auth_uri"]
+        result = client.acquire_token_by_auth_code_flow(flow, {"code": "synthetic", "state": flow["state"]})
+        assert result["error"] == "invalid_grant"
+    assert len(set(calls)) == 2
+
+
+def test_pilot_callback_and_cookie_policy(pilot, monkeypatch):
+    import src.app as web
+    monkeypatch.setattr(web, "Config", pilot)
+    monkeypatch.setattr(web, "_pilot_sign_in", pilot.validate_runtime())
+    monkeypatch.setitem(web.app.config, "SECRET_KEY", pilot.FLASK_SECRET_KEY)
+    monkeypatch.setitem(web.app.config, "SESSION_COOKIE_SECURE", True)
+    client = web.app.test_client()
+    good = dict(tid=TENANT, oid=TESTER, aud=STAFF, exp=int(time.time()) + 300)
+    result = {}
+    monkeypatch.setattr(web, "_msal_app", lambda: SimpleNamespace(acquire_token_by_auth_code_flow=lambda *_: result))
+    for change in (dict(oid=STAFF), dict(tid=STAFF), dict(aud=CLIENT), dict(exp=0), dict(exp=None),
+                   dict(auth="bypass"), dict(oid=None), {}):
+        result.clear()
+        result.update(id_token_claims={**good, **change, "extra": CANARY}, access_token=CANARY)
+        with client.session_transaction(base_url=BASE_URL) as session:
+            session["auth_flow"] = {"state": "test"}
+            session["user"] = good
+        response = client.get("/auth/callback", base_url=BASE_URL)
+        assert response.status_code == (401 if change else 302)
+        with client.session_transaction(base_url=BASE_URL) as session:
+            assert "auth_flow" not in session and CANARY not in str(dict(session))
+            assert session.get("user") == (None if change else good)
+    with client.session_transaction(base_url=BASE_URL) as session:
+        session["user"] = dict(good, oid=STAFF)
+    client.get("/", base_url=BASE_URL)
+    with client.session_transaction(base_url=BASE_URL) as session:
+        assert "user" not in session
+
+    result.clear()
+    result.update(error="invalid_grant", error_description=CANARY)
+    with client.session_transaction(base_url=BASE_URL) as session:
+        session["auth_flow"] = {"state": "test"}
+    denied = client.get("/auth/callback", base_url=BASE_URL)
+    assert denied.status_code == 401 and CANARY.encode() not in denied.data

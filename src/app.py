@@ -75,7 +75,7 @@ from src.maintenance_helpers import (
     collect_duplicate_snapshot as _collect_duplicate_snapshot_helper,
 )
 
-Config.validate_runtime()
+_pilot_sign_in = Config.validate_runtime()
 
 app = Flask(__name__, template_folder="../templates", static_folder="../static")
 _RELEASE = release_info()
@@ -248,10 +248,15 @@ _msal_app_instance: Optional[msal.ConfidentialClientApplication] = None
 def _msal_app() -> msal.ConfidentialClientApplication:
     global _msal_app_instance
     if _msal_app_instance is None:
+        options = {"client_credential": Config.MSAL_CLIENT_SECRET}
+        if _pilot_sign_in:
+            options = {
+                "client_credential": {"client_assertion": _pilot_sign_in.signer.client_assertion},
+                "instance_discovery": False,
+                "exclude_scopes": ["offline_access"],
+            }
         _msal_app_instance = msal.ConfidentialClientApplication(
-            Config.MSAL_CLIENT_ID,
-            authority=Config.MSAL_AUTHORITY,
-            client_credential=Config.MSAL_CLIENT_SECRET,
+            Config.MSAL_CLIENT_ID, authority=Config.MSAL_AUTHORITY, **options
         )
     return _msal_app_instance
 
@@ -325,6 +330,8 @@ def clear_stale_bypass_session():
     # authenticated when bypass is now disabled.
     if _auth_bypass_enabled():
         return None
+    if _pilot_sign_in and "user" in session and not _pilot_sign_in.accepts(session["user"]):
+        session.pop("user", None)
     if _is_bypass_session_user(session.get("user")):
         session.pop("user", None)
         session.pop("auth_flow", None)
@@ -576,7 +583,9 @@ def login():
 
 @app.route("/auth/callback")
 def auth_callback():
-    auth_flow = session.get("auth_flow")
+    auth_flow = session.pop("auth_flow", None)
+    if _pilot_sign_in:
+        session.pop("user", None)
     if not auth_flow:
         return render_template(
             "login_error.html",
@@ -591,9 +600,13 @@ def auth_callback():
             auth_flow,
             request.args,
         )
-        if "error" in result:
-            return render_template("login_error.html", error=result.get("error_description", "Authentication failed")), 401
-        session["user"] = result.get("id_token_claims", {})
+        claims = result.get("id_token_claims", {})
+        if "error" in result or (_pilot_sign_in and not _pilot_sign_in.accepts(claims)):
+            return render_template("login_error.html", error="Authentication failed"), 401
+        if _pilot_sign_in:
+            fields = ("oid", "tid", "aud", "exp", "name", "preferred_username")
+            claims = {field: claims[field] for field in fields if field in claims}
+        session["user"] = claims
     except Exception:
         return render_template("login_error.html", error="Authentication failed"), 401
 

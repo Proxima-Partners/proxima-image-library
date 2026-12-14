@@ -112,22 +112,29 @@ class CertificateAssertion:
         except Exception:
             raise SharePointAuthenticationError(TOKEN_ERROR) from None
 
-    def token_data(self):
+    def uses_same_key(self, other):
+        return self._key.public_key().public_numbers() == other._key.public_key().public_numbers()
+
+    def client_assertion(self):
+        """MSAL calls this for each exchange. Never cache a signed assertion."""
         try:
             timestamp = self.validate_current()
             now = int(timestamp)
             expires = min(now + 300, int(self._certificate.not_valid_after_utc.timestamp()))
             if expires <= now:
                 raise ValueError()
-            assertion = jwt.encode(dict(aud=self.token_url, iss=self.client_id, sub=self.client_id,
-                                        iat=now, nbf=now, exp=expires, jti=str(uuid.uuid4())), self._key,
-                                   algorithm='PS256', headers={'typ': 'JWT', 'x5t#S256': self._thumbprint})
-            return dict(client_id=self.client_id, grant_type='client_credentials',
-                        scope='https://graph.microsoft.com/.default',
-                        client_assertion_type='urn:ietf:params:oauth:client-assertion-type:jwt-bearer',
-                        client_assertion=assertion)
+            claims = dict(aud=self.token_url, iss=self.client_id, sub=self.client_id,
+                          iat=now, nbf=now, exp=expires, jti=str(uuid.uuid4()))
+            return jwt.encode(claims, self._key, algorithm='PS256',
+                              headers={'typ': 'JWT', 'x5t#S256': self._thumbprint})
         except Exception:
             raise SharePointAuthenticationError(TOKEN_ERROR) from None
+
+    def token_data(self):
+        return dict(client_id=self.client_id, grant_type='client_credentials',
+                    scope='https://graph.microsoft.com/.default',
+                    client_assertion_type='urn:ietf:params:oauth:client-assertion-type:jwt-bearer',
+                    client_assertion=self.client_assertion())
 
 
 def certificate_credential(environment=None):
