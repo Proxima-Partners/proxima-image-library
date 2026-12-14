@@ -573,10 +573,15 @@ def login():
     if session.pop("force_prompt_login", False):
         flow_kwargs["prompt"] = "login"
 
+    # MSAL adds openid and profile itself. The pilot uses no delegated API
+    # scopes. SharePoint requests belong to the separate certificate reader.
     flow = _msal_app().initiate_auth_code_flow(
-        Config.MSAL_SCOPES,
+        [] if _pilot_sign_in else Config.MSAL_SCOPES,
         **flow_kwargs,
     )
+    if _pilot_sign_in and not _pilot_sign_in.accepts_flow(flow):
+        session.pop("auth_flow", None)
+        return render_template("login_error.html", error="Unable to start sign-in"), 503
     session["auth_flow"] = flow
     return redirect(flow["auth_uri"])
 
@@ -586,6 +591,8 @@ def auth_callback():
     auth_flow = session.pop("auth_flow", None)
     if _pilot_sign_in:
         session.pop("user", None)
+        if auth_flow and not _pilot_sign_in.accepts_flow(auth_flow):
+            return render_template("login_error.html", error="Please start sign-in again"), 401
     if not auth_flow:
         return render_template(
             "login_error.html",

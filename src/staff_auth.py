@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 import os
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
 from src.sharepoint_auth import CertificateAssertion
@@ -12,6 +12,23 @@ from src.sharepoint_auth import CertificateAssertion
 class PilotSignIn:
     signer: CertificateAssertion
     object_id: str
+
+    @staticmethod
+    def accepts_flow(flow):
+        """Both the redirect and the code exchange must request identity only."""
+        if not isinstance(flow, dict):
+            return False
+        scopes = flow.get("scope")
+        uri = flow.get("auth_uri")
+        if not isinstance(scopes, list) or not isinstance(uri, str):
+            return False
+        try:
+            query = parse_qs(urlsplit(uri).query, keep_blank_values=True)
+        except ValueError:
+            return False
+        requested = query.get("scope", [])
+        return (len(requested) == 1 and sorted(requested[0].split()) == ["openid", "profile"]
+                and len(scopes) == 2 and "openid" in scopes and "profile" in scopes)
 
     def accepts(self, claims):
         # Apply the same policy to signed cookies issued before a configuration change.

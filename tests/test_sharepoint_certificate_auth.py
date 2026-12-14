@@ -366,6 +366,7 @@ def test_pilot_requires_distinct_reader(pilot, monkeypatch, valid):
 def test_real_msal_authorization_code_uses_fresh_staff_assertions(pilot, staff_pair, monkeypatch):
     import jwt
     import msal
+    from urllib.parse import parse_qs, urlsplit
     from requests import Response
     import src.app as web
 
@@ -381,6 +382,8 @@ def test_real_msal_authorization_code_uses_fresh_staff_assertions(pilot, staff_p
         r._content = json.dumps(body).encode()
         return r
 
+    provider_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
     class OfflineEntra:
         def get(self, url, **kwargs):
             assert url == pilot.MSAL_AUTHORITY + "/v2.0/.well-known/openid-configuration"
@@ -391,23 +394,85 @@ def test_real_msal_authorization_code_uses_fresh_staff_assertions(pilot, staff_p
         def post(self, url, data, **kwargs):
             assert url == policy.signer.token_url
             assert data["grant_type"] == "authorization_code" and data["client_id"] == STAFF
+            assert sorted(data["scope"].split()) == ["openid", "profile"]
             assert "client_secret" not in data and data["client_assertion_type"].endswith(":jwt-bearer")
             claims = jwt.decode(data["client_assertion"], staff_pair[1].public_key(),
                                 algorithms=["PS256"], audience=url, issuer=STAFF)
             assert claims["sub"] == STAFF
             calls.append(claims["jti"])
-            return response(400, {"error": "invalid_grant"})
+            if len(calls) == 1:
+                return response(400, {"error": "invalid_grant"})
+            now = int(time.time())
+            identity = dict(iss=pilot.MSAL_AUTHORITY + "/v2.0", tid=TENANT, oid=TESTER,
+                            aud=STAFF, sub="offline-tester", nonce=query["nonce"][0],
+                            iat=now, nbf=now, exp=now + 300)
+            return response(200, dict(id_token=jwt.encode(identity, provider_key, algorithm="RS256"),
+                                      access_token=CANARY, scope="openid profile",
+                                      expires_in=300, token_type="Bearer"))
 
     constructor = msal.ConfidentialClientApplication
     monkeypatch.setattr(msal, "ConfidentialClientApplication",
                         lambda *a, **kw: constructor(*a, http_client=OfflineEntra(), **kw))
-    for _ in range(2):
-        client = web._msal_app()
-        flow = client.initiate_auth_code_flow(pilot.MSAL_SCOPES, redirect_uri=pilot.MSAL_REDIRECT_URI)
-        assert "offline_access" not in flow["auth_uri"]
-        result = client.acquire_token_by_auth_code_flow(flow, {"code": "synthetic", "state": flow["state"]})
-        assert result["error"] == "invalid_grant"
+    monkeypatch.setitem(web.app.config, "SECRET_KEY", pilot.FLASK_SECRET_KEY)
+    monkeypatch.setitem(web.app.config, "SESSION_COOKIE_SECURE", True)
+    client = web.app.test_client()
+    for expected in (401, 302):
+        start = client.get("/login", base_url=BASE_URL)
+        assert start.status_code == 302
+        query = parse_qs(urlsplit(start.location).query)
+        assert query["client_id"] == [STAFF]
+        assert query["redirect_uri"] == [pilot.MSAL_REDIRECT_URI]
+        assert sorted(query["scope"][0].split()) == ["openid", "profile"]
+        result = client.get("/auth/callback", base_url=BASE_URL,
+                            query_string={"code": "synthetic", "state": query["state"][0]})
+        assert result.status_code == expected
+        with client.session_transaction(base_url=BASE_URL) as session:
+            assert "auth_flow" not in session and CANARY not in str(dict(session))
+            if expected == 302:
+                assert policy.accepts(session["user"])
+            else:
+                assert "user" not in session
     assert len(set(calls)) == 2
+
+
+IDENTITY_FLOW = {"state": "test", "scope": ["profile", "openid"],
+                 "auth_uri": "https://login.example.test/authorize?scope=openid%20profile"}
+
+
+@pytest.mark.parametrize("added", ["User.Read", "offline_access", "email", "https://graph.microsoft.com/.default"])
+def test_pilot_refuses_broader_redirects_and_stale_flows(pilot, monkeypatch, added):
+    import src.app as web
+    policy = pilot.validate_runtime()
+    monkeypatch.setattr(web, "Config", pilot)
+    monkeypatch.setattr(web, "_pilot_sign_in", policy)
+    monkeypatch.setitem(web.app.config, "SECRET_KEY", pilot.FLASK_SECRET_KEY)
+    client = web.app.test_client()
+    flow = dict(IDENTITY_FLOW, auth_uri=IDENTITY_FLOW["auth_uri"] + "+" + added)
+    def unexpected_exchange(*args, **kwargs):
+        pytest.fail("A stale pilot flow must not reach the token endpoint")
+    monkeypatch.setattr(web, "_msal_app", lambda: SimpleNamespace(
+        initiate_auth_code_flow=lambda *a, **kw: flow, acquire_token_by_auth_code_flow=unexpected_exchange))
+    assert client.get("/login", base_url=BASE_URL).status_code == 503
+    with client.session_transaction(base_url=BASE_URL) as session:
+        assert "auth_flow" not in session
+        session["auth_flow"] = dict(IDENTITY_FLOW, scope=["openid", "profile", added])
+    assert client.get("/auth/callback", base_url=BASE_URL).status_code == 401
+    with client.session_transaction(base_url=BASE_URL) as session:
+        assert "auth_flow" not in session and "user" not in session
+
+
+def test_nonpilot_sign_in_keeps_configured_scopes(pilot, monkeypatch):
+    import src.app as web
+    monkeypatch.setattr(web, "Config", pilot)
+    monkeypatch.setattr(web, "_pilot_sign_in", None)
+    monkeypatch.setitem(web.app.config, "SECRET_KEY", pilot.FLASK_SECRET_KEY)
+    seen = []
+    def initiate(scopes, **kwargs):
+        seen.append(scopes)
+        return {"auth_uri": BASE_URL + "/authorize"}
+    monkeypatch.setattr(web, "_msal_app", lambda: SimpleNamespace(initiate_auth_code_flow=initiate))
+    assert web.app.test_client().get("/login", base_url=BASE_URL).status_code == 302
+    assert seen == [["User.Read"]]
 
 
 def test_pilot_callback_and_cookie_policy(pilot, monkeypatch):
@@ -425,7 +490,7 @@ def test_pilot_callback_and_cookie_policy(pilot, monkeypatch):
         result.clear()
         result.update(id_token_claims={**good, **change, "extra": CANARY}, access_token=CANARY)
         with client.session_transaction(base_url=BASE_URL) as session:
-            session["auth_flow"] = {"state": "test"}
+            session["auth_flow"] = dict(IDENTITY_FLOW)
             session["user"] = good
         response = client.get("/auth/callback", base_url=BASE_URL)
         assert response.status_code == (401 if change else 302)
@@ -441,6 +506,6 @@ def test_pilot_callback_and_cookie_policy(pilot, monkeypatch):
     result.clear()
     result.update(error="invalid_grant", error_description=CANARY)
     with client.session_transaction(base_url=BASE_URL) as session:
-        session["auth_flow"] = {"state": "test"}
+        session["auth_flow"] = dict(IDENTITY_FLOW)
     denied = client.get("/auth/callback", base_url=BASE_URL)
     assert denied.status_code == 401 and CANARY.encode() not in denied.data
